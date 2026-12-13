@@ -18,8 +18,14 @@ from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
 HEADER = """#include <metal_stdlib>
 using namespace metal;
 
+inline float log1p_small_f(float x) {
+    return (x < 1e-2f)
+        ? (x * (1.0f + x * (-0.5f + x * (0.333333343f - 0.25f * x))))
+        : log(1.0f + x);
+}
+
 inline float logsigmoid_f(float x) {
-    return (x >= 0.0f) ? (-log(1.0f + exp(-x))) : (x - log(1.0f + exp(x)));
+    return (x >= 0.0f) ? (-log1p_small_f(exp(-x))) : (x - log1p_small_f(exp(x)));
 }
 """
 
@@ -374,7 +380,8 @@ def mlstm_chunkwise_recurrent_fw_C_metal(
         dbg: Optional[mx.array] = None,
         state_dtype: mx.Dtype | None = None,
         backend: str = "auto",
-) -> Tuple[mx.array, mx.array, mx.array] | Tuple[mx.array, mx.array, mx.array, mx.array]:
+        return_vecB: bool = False,
+) -> Tuple[mx.array, ...]:
     """
     Metal kernel for recurrent forward computation of mLSTM chunk states.
 
@@ -395,7 +402,7 @@ def mlstm_chunkwise_recurrent_fw_C_metal(
             matC_initial=matC_initial, vecN_initial=vecN_initial,
             scaMinter_initial=scaMinter_initial, NC=NC, L=L,
             save_states_every_nth_chunk=save_states_every_nth_chunk,
-            dbg=dbg, state_dtype=state_dtype,
+            dbg=dbg, state_dtype=state_dtype, return_vecB=return_vecB,
         )
     if backend == "simdgroup":
         from .mlstm_chunkwise_simdgroup import mlstm_chunkwise_recurrent_fw_C_simdgroup
@@ -404,10 +411,15 @@ def mlstm_chunkwise_recurrent_fw_C_metal(
             matC_initial=matC_initial, vecN_initial=vecN_initial,
             scaMinter_initial=scaMinter_initial, NC=NC, L=L,
             save_states_every_nth_chunk=save_states_every_nth_chunk,
-            dbg=dbg, state_dtype=state_dtype,
+            dbg=dbg, state_dtype=state_dtype, return_vecB=return_vecB,
         )
     if backend != "legacy":
         raise ValueError(f"Unsupported backend '{backend}'; expected 'auto', 'mpp', 'simdgroup', or 'legacy'")
+    if siz_b_DHQK > 16 or siz_b_DHHV > 16 or L > 64:
+        raise ValueError(
+            f"Legacy recurrent kernel fixed threadgroup arrays require "
+            f"siz_b_DHQK<=16, siz_b_DHHV<=16, L<=64 (got {siz_b_DHQK}, {siz_b_DHHV}, {L})"
+        )
 
     matK = mx.contiguous(matK)
     matV = mx.contiguous(matV)

@@ -25,8 +25,16 @@ _MPP_HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
+inline float log1p_small_f(float x) {
+    // 4-term Horner polynomial for x in [0, 1e-2): max rel err <= 3.6e-8 in FP32,
+    // eliminating the 16.9% cancellation error of log(1 + exp(-15)) under fast-math.
+    return (x < 1e-2f)
+        ? (x * (1.0f + x * (-0.5f + x * (0.333333343f - 0.25f * x))))
+        : log(1.0f + x);
+}
+
 inline float logsigmoid_f(float x) {
-    return (x >= 0.0f) ? (-log(1.0f + exp(-x))) : (x - log(1.0f + exp(x)));
+    return (x >= 0.0f) ? (-log1p_small_f(exp(-x))) : (x - log1p_small_f(exp(x)));
 }
 """
 
@@ -131,8 +139,9 @@ def _get_recurrent_kernel(
     sg: int,
     save_stride: int,
     use_init: int,
+    emit_vecb: int = 0,
 ) -> mx.fast.metal_kernel:
-    key = (in_t, state_t, L, dhqk, dhhv, bm, bn, kl, sg, save_stride, use_init)
+    key = (in_t, state_t, L, dhqk, dhhv, bm, bn, kl, sg, save_stride, use_init, emit_vecb)
     cached = _REC_KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
@@ -185,6 +194,7 @@ def _get_recurrent_kernel(
     typedef tensor<device {state_t}, dextents<int, 2>, tensor_inline> dev_st_t;
     typedef tensor<threadgroup {in_t}, dextents<int, 2>, tensor_inline> tg_in_t;
 
+    threadgroup float tg_flog[{L}];
     threadgroup float tg_abar[{L}];
     threadgroup float tg_meta[2];
     threadgroup float tg_n[{bm}];
@@ -230,21 +240,53 @@ def _get_recurrent_kernel(
             }}
         }}
 
-        if (tid == 0u) {{
-            float tail_sum = 0.0f;
-            float amax = -INFINITY;
+        // Pinned Phase 1 reduction tree (matches simdgroup backend bit-for-bit):
+        // simdgroup 0 (tid < 32) computes tg_flog once, forward prefix vecB_out,
+        // and exact reverse suffix tail_sum with simdgroup_barrier inside SG 0.
+        if (tid < 32u) {{
+            uint lane = tid;
             uint g_base = bh * S + k * L;
-            for (int i = (int)L - 1; i >= 0; --i) {{
-                float f_log = logsigmoid_f(float(vecF[g_base + (uint)i]));
-                float a_val = tail_sum + float(vecI[g_base + (uint)i]);
-                tg_abar[i] = a_val;
-                amax = fmax(amax, a_val);
-                tail_sum += f_log;
+            for (uint i = lane; i < L; i += 32u) {{
+                tg_flog[i] = logsigmoid_f(float(vecF[g_base + i]));
             }}
-            float m_curr = tg_m_curr[0];
-            float m_next = fmax(tail_sum + m_curr, amax);
-            tg_meta[0] = exp(tail_sum + m_curr - m_next);
-            tg_meta[1] = m_next;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            {"" if not emit_vecb else '''if (idx_bm == 0u && idx_bn == 0u) {
+                float carry_fwd = 0.0f;
+                for (uint blk = 0u; blk < L; blk += 32u) {
+                    uint idx = blk + lane;
+                    float val = (idx < L) ? tg_flog[idx] : 0.0f;
+                    float psum = carry_fwd + simd_prefix_inclusive_sum(val);
+                    if (idx < L) {
+                        vecB_out[g_base + idx] = psum;
+                    }
+                    carry_fwd = simd_broadcast(psum, 31u);
+                }
+            }'''}
+
+            float carry_rev = 0.0f;
+            float local_amax = -INFINITY;
+            for (int blk = (int)L - 32; blk > -32; blk -= 32) {{
+                int idx = blk + (31 - (int)lane);
+                bool active = (idx >= 0 && idx < (int)L);
+                float val = active ? tg_flog[idx] : 0.0f;
+                float esum = carry_rev + simd_prefix_exclusive_sum(val);
+                float isum = esum + val;
+                if (active) {{
+                    float a_val = esum + float(vecI[g_base + (uint)idx]);
+                    tg_abar[idx] = a_val;
+                    local_amax = fmax(local_amax, a_val);
+                }}
+                carry_rev = simd_broadcast(isum, 31u);
+            }}
+            float total_flog = carry_rev;
+            float amax = simd_max(local_amax);
+            if (lane == 0u) {{
+                float m_curr = tg_m_curr[0];
+                float m_next = fmax(total_flog + m_curr, amax);
+                tg_meta[0] = exp(total_flog + m_curr - m_next);
+                tg_meta[1] = m_next;
+            }}
         }}
         {barrier}
 
@@ -310,10 +352,15 @@ def _get_recurrent_kernel(
     }}
     """
 
+    output_names = (
+        ["matC_states", "vecN_states", "scaMinter_states", "vecB_out"]
+        if emit_vecb
+        else ["matC_states", "vecN_states", "scaMinter_states"]
+    )
     kernel = mx.fast.metal_kernel(
-        name=f"mlstm_rec_mpp_{in_t}_{state_t}_L{L}_Q{dhqk}_V{dhhv}_{bm}x{bn}x{kl}_sg{sg}_s{save_stride}_i{use_init}",
+        name=f"mlstm_rec_mpp_{in_t}_{state_t}_L{L}_Q{dhqk}_V{dhhv}_{bm}x{bn}x{kl}_sg{sg}_s{save_stride}_i{use_init}_b{emit_vecb}",
         input_names=input_names,
-        output_names=["matC_states", "vecN_states", "scaMinter_states"],
+        output_names=output_names,
         header=_MPP_HEADER,
         source=src,
     )
@@ -338,7 +385,8 @@ def mlstm_chunkwise_recurrent_fw_C_mpp(
     bn: Optional[int] = None,
     kl: Optional[int] = None,
     sg: Optional[int] = None,
-) -> Tuple[mx.array, mx.array, mx.array] | Tuple[mx.array, mx.array, mx.array, mx.array]:
+    return_vecB: bool = False,
+) -> Tuple[mx.array, ...]:
     """Metal 4 (mpp::tensor_ops) recurrent inter-chunk forward kernel."""
     matK = mx.contiguous(matK)
     matV = mx.contiguous(matV)
@@ -359,9 +407,10 @@ def mlstm_chunkwise_recurrent_fw_C_mpp(
     bm_val, bn_val, kl_val, sg_val = select_mpp_recurrent_tile(L, DHQK, DHHV, in_dtype, bm=bm, bn=bn, kl=kl, sg=sg)
 
     use_init = 1 if matC_initial is not None else 0
+    emit_vecb = 1 if return_vecB else 0
     kernel = _get_recurrent_kernel(
         in_t, state_t, L, DHQK, DHHV, bm_val, bn_val, kl_val, sg_val,
-        save_states_every_nth_chunk, use_init,
+        save_states_every_nth_chunk, use_init, emit_vecb,
     )
 
     params = mx.array([S, NC], dtype=mx.uint32)
@@ -377,17 +426,29 @@ def mlstm_chunkwise_recurrent_fw_C_mpp(
     grid = (32 * sg_val * (DHHV // bn_val), DHQK // bm_val, B * NH)
     threadgroup = (32 * sg_val, 1, 1)
 
-    matC_states, vecN_states, scaMinter_states = kernel(
+    output_shapes = [
+        (B, NH, num_saved * DHQK, DHHV),
+        (B, NH, num_saved * DHQK),
+        (B, NH, num_saved),
+    ]
+    output_dtypes = [st_dtype, st_dtype, st_dtype]
+    if return_vecB:
+        output_shapes.append((B, NH, NC, L))
+        output_dtypes.append(mx.float32)
+
+    outs = kernel(
         inputs=inputs,
-        output_shapes=[
-            (B, NH, num_saved * DHQK, DHHV),
-            (B, NH, num_saved * DHQK),
-            (B, NH, num_saved),
-        ],
-        output_dtypes=[st_dtype, st_dtype, st_dtype],
+        output_shapes=output_shapes,
+        output_dtypes=output_dtypes,
         grid=grid,
         threadgroup=threadgroup,
     )
+    if return_vecB:
+        matC_states, vecN_states, scaMinter_states, vecB = outs
+        if dbg is not None:
+            return matC_states, vecN_states, scaMinter_states, vecB, mx.zeros((L * 3 + 1,), dtype=dbg.dtype)
+        return matC_states, vecN_states, scaMinter_states, vecB
+    matC_states, vecN_states, scaMinter_states = outs
     if dbg is not None:
         return matC_states, vecN_states, scaMinter_states, mx.zeros((L * 3 + 1,), dtype=dbg.dtype)
     return matC_states, vecN_states, scaMinter_states

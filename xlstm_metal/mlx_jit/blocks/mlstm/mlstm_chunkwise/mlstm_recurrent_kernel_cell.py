@@ -90,6 +90,18 @@ _DTYPE_TO_METAL = {
 
 _RECURRENT_LOOP_HEADER = """#include <metal_stdlib>
 using namespace metal;
+
+inline float log1p_small_f(float x) {
+    // 4-term Horner polynomial for x in [0, 1e-2): max rel err <= 3.6e-8 in FP32,
+    // eliminating the 16.9% cancellation error of log(1 + exp(-15)) under fast-math.
+    return (x < 1e-2f)
+        ? (x * (1.0f + x * (-0.5f + x * (0.333333343f - 0.25f * x))))
+        : log(1.0f + x);
+}
+
+inline float logsigmoid_f(float x) {
+    return (x >= 0.0f) ? (-log1p_small_f(exp(-x))) : (x - log1p_small_f(exp(x)));
+}
 """
 
 _RECURRENT_LOOP_CACHE: dict[tuple, mx.fast.metal_kernel] = {}
@@ -177,7 +189,7 @@ def _get_recurrent_loop_kernel(
     for (uint t = 0u; t < S; ++t) {{
         float i_t = float(i_preact[g_bh_off + t]);
         float f_t = float(f_preact[g_bh_off + t]);
-        float f_log = (f_t >= 0.0f) ? (-log(1.0f + exp(-f_t))) : (f_t - log(1.0f + exp(f_t)));
+        float f_log = logsigmoid_f(f_t);
         float m_new = fmax(f_log + m_reg, i_t);
         float f_gate = exp(f_log + m_reg - m_new);
         float i_gate = exp(i_t - m_new);

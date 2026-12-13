@@ -211,32 +211,47 @@ class mLSTMParallelKernelCell(nn.Module):
             else:
                 q_c, k_c, v_c, i_c, f_c = q, k, v, i_preact, f_preact
 
-            # ===== Phase 1: Recurrent (Inter-chunk states) =====
-            matC_states, vecN_states, scaMinter_states = (
-                mlstm_chunkwise_recurrent_fw_C_metal(
-                    matK=k_c,
-                    matV=v_c,
-                    vecF=f_c,
-                    vecI=i_c,
-                    matC_initial=c_initial,
-                    vecN_initial=n_initial,
-                    scaMinter_initial=m_initial,
-                    NC=NC,
-                    L=L,
-                    state_dtype=self.state_dtype,
-                    backend=self.kernel_backend,
+            # ===== Phase 1: Recurrent (Inter-chunk states + single-source vecB) =====
+            if self.kernel_backend != "legacy":
+                matC_states, vecN_states, scaMinter_states, vecB = (
+                    mlstm_chunkwise_recurrent_fw_C_metal(
+                        matK=k_c,
+                        matV=v_c,
+                        vecF=f_c,
+                        vecI=i_c,
+                        matC_initial=c_initial,
+                        vecN_initial=n_initial,
+                        scaMinter_initial=m_initial,
+                        NC=NC,
+                        L=L,
+                        state_dtype=self.state_dtype,
+                        backend=self.kernel_backend,
+                        return_vecB=True,
+                    )
                 )
-            )
+            else:
+                matC_states, vecN_states, scaMinter_states = (
+                    mlstm_chunkwise_recurrent_fw_C_metal(
+                        matK=k_c,
+                        matV=v_c,
+                        vecF=f_c,
+                        vecI=i_c,
+                        matC_initial=c_initial,
+                        vecN_initial=n_initial,
+                        scaMinter_initial=m_initial,
+                        NC=NC,
+                        L=L,
+                        state_dtype=self.state_dtype,
+                        backend=self.kernel_backend,
+                    )
+                )
+                vecF_chunked = as_dtype(f_c, mx.float32).reshape(B, NH, NC, L)
+                zero = mx.array(0.0, dtype=mx.float32)
+                vecF_logsig = mx.negative(mx.logaddexp(zero, mx.negative(vecF_chunked)))
+                vecB = mx.cumsum(vecF_logsig, axis=-1)
 
             # ===== Phase 2: Parallel (Intra-chunk outputs) =====
-            # Reshape for chunked processing (keep gate cumsum in float32 for stability)
             vecI_chunked = i_c.reshape(B, NH, NC, L)
-            vecF_chunked = as_dtype(f_c, mx.float32).reshape(B, NH, NC, L)
-
-            # Compute cumulative log forget gates (for intra-chunk) via stable logaddexp
-            zero = mx.array(0.0, dtype=mx.float32)
-            vecF_logsig = mx.negative(mx.logaddexp(zero, mx.negative(vecF_chunked)))
-            vecB = mx.cumsum(vecF_logsig, axis=-1)
 
             # Query scaling factor
             qk_scale = as_dtype(self.qk_scale, mx.float32)

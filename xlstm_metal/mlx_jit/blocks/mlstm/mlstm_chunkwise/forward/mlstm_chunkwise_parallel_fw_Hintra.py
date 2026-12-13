@@ -43,7 +43,6 @@ PARALLEL_FW_HINTRA_SRC = r"""
     // Extract scalars
     float qk_scale = scalar_params[0];
     float EPS = scalar_params[1];
-    float MINIMUM_MAX_VAL = scalar_params[2];
 
     uint idx_b_NC = idx_b_NC_BNH % NC;
     uint idx_b_BNH = idx_b_NC_BNH / NC;
@@ -464,6 +463,11 @@ def mlstm_chunkwise_parallel_fw_Hintra_metal(
         )
     if backend != "legacy":
         raise ValueError(f"Unsupported backend '{backend}'; expected 'auto', 'mpp', 'simdgroup', or 'legacy'")
+    if max(siz_b_LQ, siz_b_LKV, siz_b_DHQK, siz_b_DHHV) > 16:
+        raise ValueError(
+            f"Legacy parallel kernel fixed threadgroup arrays require tile dims <= 16 "
+            f"(got LQ={siz_b_LQ}, LKV={siz_b_LKV}, DHQK={siz_b_DHQK}, DHHV={siz_b_DHHV})"
+        )
 
     matQ = mx.contiguous(matQ)
     matK = mx.contiguous(matK)
@@ -482,7 +486,7 @@ def mlstm_chunkwise_parallel_fw_Hintra_metal(
                        siz_b_DHQK, siz_b_DHHV], dtype=mx.uint32)
     scalar_params = mx.concatenate([
         mx.array(qk_scale, dtype=mx.float32).reshape(1),
-        mx.array([eps, minimum_max_val], dtype=mx.float32),
+        mx.array([eps], dtype=mx.float32),
     ])
 
     # Prepare strides (per (b, h) slice)
