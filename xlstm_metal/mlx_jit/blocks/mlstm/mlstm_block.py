@@ -181,20 +181,23 @@ class mLSTMBlock(nn.Module):
         self.compute_dtype = compute_dtype
         self.state_dtype = state_dtype
 
-        # Compute dimensions with proper rounding (matches safetensors)
-        # QK dimension per head
-        qk_dim_per_head_unrounded = int(embedding_dim * qk_dim_factor / num_heads)
-        self.qk_dim_per_head = self._round_up_to_multiple(
-            qk_dim_per_head_unrounded,
-            mlstm_round_up_to_multiple_of
+        # Compute dimensions matching HuggingFace xLSTMConfig & config_loader.py:
+        # round total qk_dim / v_dim to mlstm_round_up_to_multiple_of, then divide by num_heads.
+        qk_dim_total = self._round_up_to_multiple(
+            int(embedding_dim * qk_dim_factor),
+            mlstm_round_up_to_multiple_of,
         )
-
-        # V dimension per head
-        v_dim_per_head_unrounded = int(embedding_dim * v_dim_factor / num_heads)
-        self.v_dim_per_head = self._round_up_to_multiple(
-            v_dim_per_head_unrounded,
-            mlstm_round_up_to_multiple_of
+        v_dim_total = self._round_up_to_multiple(
+            int(embedding_dim * v_dim_factor),
+            mlstm_round_up_to_multiple_of,
         )
+        if qk_dim_total % num_heads != 0 or v_dim_total % num_heads != 0:
+            raise ValueError(
+                f"Rounded qk_dim ({qk_dim_total}) and v_dim ({v_dim_total}) "
+                f"must be divisible by num_heads ({num_heads})"
+            )
+        self.qk_dim_per_head = qk_dim_total // num_heads
+        self.v_dim_per_head = v_dim_total // num_heads
 
         # Total hidden dimension (for output projection)
         self.hidden_size = num_heads * self.v_dim_per_head

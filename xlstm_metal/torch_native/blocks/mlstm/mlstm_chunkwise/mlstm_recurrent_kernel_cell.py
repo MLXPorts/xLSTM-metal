@@ -113,8 +113,7 @@ class mLSTMRecurrentKernelCell(nn.Module):
 
             # Stabilized exponential gates
             # m_t = max(f_log + m_{t-1}, i_t)
-            one = torch.tensor(1.0, dtype=f_t.dtype, device=f_t.device)
-            f_log = torch.neg(torch.log(torch.add(one, torch.exp(torch.neg(f_t)))))
+            f_log = torch.nn.functional.logsigmoid(f_t)
             m_new = torch.maximum(torch.add(f_log, m), i_t)
 
             # Normalized gates

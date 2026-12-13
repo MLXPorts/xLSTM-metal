@@ -61,6 +61,8 @@ torch::Tensor soft_cap_forward(torch::Tensor input, double cap_value) {
     TORCH_CHECK(input.scalar_type() == torch::kFloat32, "soft_cap expects float32 input");
     auto x = input.contiguous();
     auto out = torch::empty_like(x);
+    // Ensure any preceding PyTorch MPS ops (including input.contiguous()) finish before our queue reads x.
+    at::mps::getCurrentMPSStream()->synchronize(at::mps::SyncType::COMMIT_AND_WAIT);
 
     MetalContext& context = ctx();
     if (!context.pso) {
@@ -78,7 +80,7 @@ torch::Tensor soft_cap_forward(torch::Tensor input, double cap_value) {
     id<MTLCommandBuffer> command_buffer = [context.queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
     [encoder setComputePipelineState:context.pso];
-    [encoder setBuffer:in_buf offset:0 atIndex:0];
+    [encoder setBuffer:in_buf offset:static_cast<NSUInteger>(x.storage_offset() * x.element_size()) atIndex:0];
     [encoder setBuffer:out_buf offset:0 atIndex:1];
     [encoder setBuffer:cap_buf offset:0 atIndex:2];
     [encoder setBuffer:n_buf offset:0 atIndex:3];

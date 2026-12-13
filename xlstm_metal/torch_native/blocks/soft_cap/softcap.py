@@ -28,7 +28,12 @@ class SoftCapCell(nn.Module):
             return x
         if x.device.type != "mps":
             raise RuntimeError("SoftCapCell requires tensors on MPS for Metal execution")
-        return metal_soft_cap(x, cap)
+        orig_dtype = x.dtype
+        x_in = x.to(torch.float32) if orig_dtype != torch.float32 else x
+        out = metal_soft_cap(x_in, cap)
+        if out.dtype != orig_dtype:
+            out = out.to(orig_dtype)
+        return out
 
 
 soft_cap = SoftCapCell()

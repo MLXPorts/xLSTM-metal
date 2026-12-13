@@ -748,3 +748,86 @@ def test_wired_xlstm_max_inference_chunksize_parity(tmp_path):
     for a, b, c in zip(st_un[0], st_ch[0], st_ch_last[0]):
         np.testing.assert_allclose(np.array(b), np.array(a), rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(np.array(c), np.array(a), rtol=1e-5, atol=1e-5)
+
+
+def test_torch_native_mlstm_block_mps_vs_hf_and_dim_rounding():
+    """torch_native mLSTMBlock (MPS Metal extensions) and mlx_jit both round total qk/v dim and match HF xLSTMBlock."""
+    torch = pytest.importorskip("torch")
+    xlstm_cfg_mod = pytest.importorskip("transformers.models.xlstm.configuration_xlstm")
+    xlstm_mod = pytest.importorskip("transformers.models.xlstm.modeling_xlstm")
+    from xlstm_metal.torch_native.blocks.mlstm.mlstm_block import mLSTMBlock as TorchMLSTMBlock
+
+    # D=256, NH=4, qk_dim_factor=0.5 => total qk_dim=128 => qk_dim_per_head=32 (NOT rounded up to 64 per head!)
+    mlx_small = mLSTMBlock(block_index=0, embedding_dim=256, num_heads=4, qk_dim_factor=0.5, v_dim_factor=1.0)
+    tn_blk = TorchMLSTMBlock(
+        block_index=0,
+        embedding_dim=256,
+        num_heads=4,
+        qk_dim_factor=0.5,
+        v_dim_factor=1.0,
+        gate_soft_cap=15.0,
+        ffn_proj_factor=2.0,
+        ffn_round_up_to_multiple_of=64,
+        chunk_size=16,
+        norm_eps=1e-2,
+        eps=1e-6,
+        use_bias=False,
+    ).eval()
+    assert mlx_small.qk_dim_per_head == 32 and mlx_small.v_dim_per_head == 64
+    assert tn_blk.qk_dim_per_head == 32 and tn_blk.v_dim_per_head == 64
+
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available")
+
+    hf_cfg = xlstm_cfg_mod.xLSTMConfig(
+        vocab_size=64,
+        hidden_size=256,
+        embedding_dim=256,
+        num_heads=4,
+        num_blocks=1,
+        qk_dim_factor=0.5,
+        v_dim_factor=1.0,
+        ffn_proj_factor=2.0,
+        ffn_round_up_to_multiple_of=64,
+        gate_soft_cap=15.0,
+        norm_eps=1e-2,
+        eps=1e-6,
+        use_bias=False,
+        chunk_size=16,
+        chunkwise_kernel="chunkwise--native_autograd",
+        sequence_kernel="native_sequence__native",
+        step_kernel="native",
+        mode="inference",
+        return_last_states=True,
+    )
+    hf_blk = xlstm_mod.xLSTMBlock(hf_cfg).eval()
+    mapping = {
+        "norm_mlstm.weight": "norm_mlstm.weight",
+        "mlstm_layer.q.weight": "mlstm_cell.projection_cell.q_proj.weight",
+        "mlstm_layer.k.weight": "mlstm_cell.projection_cell.k_proj.weight",
+        "mlstm_layer.v.weight": "mlstm_cell.projection_cell.v_proj.weight",
+        "mlstm_layer.igate_preact.weight": "mlstm_cell.projection_cell.igate_proj.weight",
+        "mlstm_layer.igate_preact.bias": "mlstm_cell.projection_cell.igate_proj.bias",
+        "mlstm_layer.fgate_preact.weight": "mlstm_cell.projection_cell.fgate_proj.weight",
+        "mlstm_layer.fgate_preact.bias": "mlstm_cell.projection_cell.fgate_proj.bias",
+        "mlstm_layer.ogate_preact.weight": "mlstm_cell.output_cell.ogate_proj.weight",
+        "mlstm_layer.multihead_norm.weight": "mlstm_cell.output_cell.norm.weight",
+        "mlstm_layer.out_proj.weight": "mlstm_cell.output_cell.out_proj.weight",
+        "norm_ffn.weight": "norm_ffn.weight",
+        "ffn.proj_up_gate.weight": "ffn_proj_up_gate.weight",
+        "ffn.proj_up.weight": "ffn_proj_up.weight",
+        "ffn.proj_down.weight": "ffn_proj_down.weight",
+    }
+    tn_blk.load_state_dict({dst: hf_blk.state_dict()[src].clone() for src, dst in mapping.items()}, strict=True)
+    tn_blk = tn_blk.to("mps")
+
+    rng = np.random.default_rng(7)
+    x_cpu = torch.from_numpy((2.5 + 0.3 * rng.standard_normal((1, 16, 256))).astype(np.float32))
+    with torch.no_grad():
+        y_hf, (c_hf, n_hf, m_hf) = hf_blk(x_cpu)
+        y_tn, (c_tn, n_tn, m_tn) = tn_blk(x_cpu.to("mps"))
+
+    assert float((y_tn.cpu() - y_hf).abs().max().item()) < 1e-4
+    assert float((c_tn.cpu() - c_hf).abs().max().item()) < 1e-4
+    assert float((n_tn.cpu() - n_hf).abs().max().item()) < 1e-4
+    assert float((m_tn.cpu().reshape(-1) - m_hf.reshape(-1)).abs().max().item()) < 1e-4

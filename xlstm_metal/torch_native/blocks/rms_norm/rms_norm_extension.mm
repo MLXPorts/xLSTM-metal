@@ -66,6 +66,8 @@ torch::Tensor rms_norm_forward(torch::Tensor hidden_states, torch::Tensor weight
     TORCH_CHECK(w.numel() == x.size(1), "weight length must match hidden size");
 
     auto out = torch::empty_like(x);
+    // Ensure any preceding PyTorch MPS ops (including contiguous()) finish before our queue reads x/w.
+    at::mps::getCurrentMPSStream()->synchronize(at::mps::SyncType::COMMIT_AND_WAIT);
 
     MetalContext& context = ctx();
     if (!context.pso) {
@@ -86,8 +88,8 @@ torch::Tensor rms_norm_forward(torch::Tensor hidden_states, torch::Tensor weight
     id<MTLCommandBuffer> command_buffer = [context.queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
     [encoder setComputePipelineState:context.pso];
-    [encoder setBuffer:in_buf offset:0 atIndex:0];
-    [encoder setBuffer:w_buf offset:0 atIndex:1];
+    [encoder setBuffer:in_buf offset:static_cast<NSUInteger>(x.storage_offset() * x.element_size()) atIndex:0];
+    [encoder setBuffer:w_buf offset:static_cast<NSUInteger>(w.storage_offset() * w.element_size()) atIndex:1];
     [encoder setBuffer:out_buf offset:0 atIndex:2];
     [encoder setBuffer:params_buf offset:0 atIndex:3];
 

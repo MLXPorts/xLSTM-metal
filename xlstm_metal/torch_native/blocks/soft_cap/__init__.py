@@ -1,1 +1,3 @@
-from .softcap import soft_cap
+from .softcap import SoftCapCell, soft_cap
+
+__all__ = ["SoftCapCell", "soft_cap"]

@@ -13,7 +13,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 
-from xlstm_metal.torch_native.blocks.soft_cap.softcap import SoftCap
+from xlstm_metal.torch_native.blocks.soft_cap.softcap import SoftCapCell
 
 
 class mLSTMProjectionCell(nn.Module):
@@ -50,7 +50,7 @@ class mLSTMProjectionCell(nn.Module):
         self.qk_dim_per_head = qk_dim_per_head
         self.v_dim_per_head = v_dim_per_head
         self.gate_soft_cap = gate_soft_cap
-        self.soft_cap = SoftCap()
+        self.soft_cap = SoftCapCell(gate_soft_cap)
 
         qk_dim = num_heads * qk_dim_per_head
         v_dim = num_heads * v_dim_per_head
@@ -99,9 +99,8 @@ class mLSTMProjectionCell(nn.Module):
         f_preact = self.fgate_proj(x).permute(0, 2, 1)
 
         if self.gate_soft_cap is not None:
-            cap_tensor = torch.tensor(self.gate_soft_cap, dtype=i_preact.dtype, device=i_preact.device)
-            i_preact = self.soft_cap(i_preact, cap_tensor)
-            f_preact = self.soft_cap(f_preact, cap_tensor)
+            i_preact = self.soft_cap(i_preact, self.gate_soft_cap)
+            f_preact = self.soft_cap(f_preact, self.gate_soft_cap)
 
         return q, k, v, i_preact, f_preact
 

@@ -30,12 +30,17 @@ class RMSNormCell(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type != "mps":
             raise RuntimeError("RMSNormCell requires tensors on MPS for Metal execution")
-        x_norm = x.to(torch.float32) if self.force_float32 else x
+        orig_shape = x.shape
+        last_dim = orig_shape[-1]
+        x_norm = x.to(torch.float32) if (self.force_float32 or x.dtype != torch.float32) else x
+        x_2d = x_norm.reshape(-1, last_dim).contiguous()
         w = self.weight
-        if w is not None and w.dtype != x_norm.dtype:
-            w = w.to(x_norm.dtype)
-        out = metal_rms_norm(x_norm, w, self.eps)
-        if self.force_float32 and out.dtype != x.dtype:
+        if w is None:
+            w = torch.ones((last_dim,), dtype=x_2d.dtype, device=x_2d.device)
+        elif w.dtype != x_2d.dtype:
+            w = w.to(x_2d.dtype)
+        out = metal_rms_norm(x_2d, w, self.eps).reshape(orig_shape)
+        if out.dtype != x.dtype:
             out = out.to(x.dtype)
         return out
 
