@@ -80,6 +80,8 @@ from typing import Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
+
 _DTYPE_TO_METAL = {
     mx.float32: "float",
     mx.float16: "half",
@@ -272,9 +274,9 @@ def mlstm_recurrent_step_loop_metal(
     state_t = _DTYPE_TO_METAL[st_dtype]
 
     if state is not None and state[0] is not None:
-        c_in = mx.contiguous(mx.array(state[0], dtype=st_dtype))
-        n_in = mx.contiguous(mx.array(state[1], dtype=st_dtype))
-        m_in = mx.contiguous(mx.array(state[2], dtype=st_dtype))
+        c_in = mx.contiguous(as_dtype(state[0], st_dtype))
+        n_in = mx.contiguous(as_dtype(state[1], st_dtype))
+        m_in = mx.contiguous(as_dtype(state[2], st_dtype))
         use_init = 1
     else:
         c_in = n_in = m_in = None
@@ -394,11 +396,11 @@ class mLSTMRecurrentKernelCell(nn.Module):
         new_state : (C, n, m)
             Final recurrent state after step S-1.
         """
-        q = mx.array(q, dtype=self.compute_dtype)
-        k = mx.array(k, dtype=self.compute_dtype)
-        v = mx.array(v, dtype=self.compute_dtype)
-        i_preact = mx.array(i_preact, dtype=self.compute_dtype)
-        f_preact = mx.array(f_preact, dtype=self.compute_dtype)
+        q = as_dtype(q, self.compute_dtype)
+        k = as_dtype(k, self.compute_dtype)
+        v = as_dtype(v, self.compute_dtype)
+        i_preact = as_dtype(i_preact, self.compute_dtype)
+        f_preact = as_dtype(f_preact, self.compute_dtype)
 
         if self.backend == "metal":
             return mlstm_recurrent_step_loop_metal(
@@ -422,9 +424,9 @@ class mLSTMRecurrentKernelCell(nn.Module):
             m = mx.zeros((B, NH), dtype=self.state_dtype)
         else:
             C, n, m = state
-            C = mx.array(C, dtype=self.state_dtype)
-            n = mx.array(n, dtype=self.state_dtype)
-            m = mx.array(m, dtype=self.state_dtype)
+            C = as_dtype(C, self.state_dtype)
+            n = as_dtype(n, self.state_dtype)
+            m = as_dtype(m, self.state_dtype)
 
         # Sequential processing
         h_list = []
@@ -452,29 +454,29 @@ class mLSTMRecurrentKernelCell(nn.Module):
             # Update state
             # C_t = f_t * C_{t-1} + i_t * (k_t ⊗ v_t)
             kv_outer = k_t[:, :, :, None] * v_t[:, :, None, :]  # [B, NH, DH_qk, DH_v]
-            kv_outer_state = mx.array(kv_outer, dtype=self.state_dtype)
-            f_gate_state = mx.array(f_gate, dtype=self.state_dtype)
-            i_gate_state = mx.array(i_gate, dtype=self.state_dtype)
+            kv_outer_state = as_dtype(kv_outer, self.state_dtype)
+            f_gate_state = as_dtype(f_gate, self.state_dtype)
+            i_gate_state = as_dtype(i_gate, self.state_dtype)
             C = f_gate_state[:, :, None, None] * C + i_gate_state[:, :, None, None] * kv_outer_state
 
             # n_t = f_t * n_{t-1} + i_t * k_t
-            k_state = mx.array(k_t, dtype=self.state_dtype)
+            k_state = as_dtype(k_t, self.state_dtype)
             n = f_gate_state[:, :, None] * n + i_gate_state[:, :, None] * k_state
 
             # Update m
-            m = mx.array(m_new, dtype=self.state_dtype)
+            m = as_dtype(m_new, self.state_dtype)
 
             # Compute output: h_t = (C_t @ q_t) / (|q·n| + exp(-m) + eps)
             q_scaled = q_t * mx.rsqrt(mx.array(self.qk_dim_per_head, dtype=q_t.dtype))
 
             # Numerator
-            C_compute = mx.array(C, dtype=self.compute_dtype)
+            C_compute = as_dtype(C, self.compute_dtype)
             h_num = mx.sum(C_compute * q_scaled[:, :, :, None], axis=2)  # [B, NH, DH_v]
 
             # Denominator
-            n_compute = mx.array(n, dtype=self.compute_dtype)
+            n_compute = as_dtype(n, self.compute_dtype)
             qn_dot = mx.sum(n_compute * q_scaled, axis=2, keepdims=True)  # [B, NH, 1]
-            max_val = mx.exp(mx.negative(mx.array(m, dtype=self.compute_dtype)))[:, :, None]
+            max_val = mx.exp(mx.negative(as_dtype(m, self.compute_dtype)))[:, :, None]
             h_den = mx.maximum(mx.abs(qn_dot), max_val) + eps_tensor
 
             h_t = h_num / h_den  # [B, NH, DH_v]

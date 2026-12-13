@@ -240,8 +240,7 @@ class SoftCapCell(nn.Module):
             cap_tensor = mx.array(cap, dtype=x.dtype).reshape(1)
 
         kernel = self.kernel(x.dtype)
-        x_arr = x if x.dtype in self.kernel._kernels else mx.array(x, dtype=x.dtype)
-        x_flat = x_arr.reshape(-1)
+        x_flat = mx.contiguous(x).reshape(-1)
         n = int(x_flat.size)
         shape_arr = mx.array([n], dtype=mx.uint32)
 
@@ -256,7 +255,7 @@ class SoftCapCell(nn.Module):
             grid=grid,
             threadgroup=threadgroup,
         )
-        return out_flat.reshape(x_arr.shape)
+        return out_flat.reshape(x.shape)
 
 
 # Functional interface for convenience

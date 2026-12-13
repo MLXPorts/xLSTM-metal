@@ -115,3 +115,16 @@ def resolve_dtype(name: Optional[str], default: str = "float32") -> mx.Dtype:
     if key not in _DTYPE_MAP:
         key = default
     return _DTYPE_MAP[key]
+
+
+def as_dtype(arr: mx.array, dtype: mx.Dtype) -> mx.array:
+    """Return ``arr`` with ``dtype`` without copying when it already matches.
+
+    Note: In MLX, ``mx.array(x, dtype=x.dtype)`` allocates and copies a new
+    buffer even when ``x.dtype`` already equals the target dtype, whereas
+    returning ``x`` directly (or ``x.astype(dtype)``) is zero-copy.
+    """
+    if isinstance(arr, mx.array):
+        return arr if arr.dtype == dtype else arr.astype(dtype)
+    return mx.array(arr, dtype=dtype)
+

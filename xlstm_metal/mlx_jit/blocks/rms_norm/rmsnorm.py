@@ -64,6 +64,8 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
+
 _HEADER = """#include <metal_stdlib>\nusing namespace metal;\n"""
 
 _RMS_TEMPLATE = r"""
@@ -289,16 +291,17 @@ class RMSNormCell(nn.Module):
         """
         orig_shape = x.shape
         last_dim = orig_shape[-1]
-        x_arr = mx.array(x, dtype=mx.float32 if self.force_float32 else x.dtype)
+        target_dtype = mx.float32 if self.force_float32 else x.dtype
+        x_arr = mx.contiguous(as_dtype(x, target_dtype))
         rows = int(x_arr.size // last_dim)
         x_2d = x_arr.reshape(rows, last_dim)
         if self.use_weight:
-            weight = mx.array(self.weight, dtype=x_arr.dtype)
+            weight = as_dtype(self.weight, x_arr.dtype)
         else:
             weight = mx.ones((last_dim,), dtype=x_arr.dtype)
-        eps = mx.array(self._eps, dtype=x_arr.dtype)
+        eps = as_dtype(self._eps, x_arr.dtype)
         out_2d = self.kernel.apply(x_2d, weight, eps, force_float32=self.force_float32)
-        out = out_2d.reshape(orig_shape).astype(x.dtype)
+        out = as_dtype(out_2d.reshape(orig_shape), x.dtype)
 
         if self.debug_compare:
             if mx.any(mx.isnan(out)).item():
@@ -408,7 +411,7 @@ class MultiHeadRMSNormCell(nn.Module):
         y = self.inner(x)
         y_flat = y.reshape(B, S, -1)
         if self.use_weight:
-            w = mx.array(self.weight, dtype=y_flat.dtype)
+            w = as_dtype(self.weight, y_flat.dtype)
             y_flat = mx.multiply(w, y_flat)
         return y_flat
 

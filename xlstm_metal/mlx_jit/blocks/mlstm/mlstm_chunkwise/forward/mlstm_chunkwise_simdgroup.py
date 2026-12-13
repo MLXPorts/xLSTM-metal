@@ -22,6 +22,8 @@ from typing import Optional, Tuple
 
 import mlx.core as mx
 
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
+
 _SG_HEADER = """#include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -339,9 +341,9 @@ def mlstm_chunkwise_recurrent_fw_C_simdgroup(
 
     params = mx.array([S, NC], dtype=mx.uint32)
     if use_init:
-        c0 = mx.contiguous(mx.array(matC_initial, dtype=st_dtype))
-        n0 = mx.contiguous(mx.array(vecN_initial, dtype=st_dtype))
-        m0 = mx.contiguous(mx.array(scaMinter_initial, dtype=st_dtype))
+        c0 = mx.contiguous(as_dtype(matC_initial, st_dtype))
+        n0 = mx.contiguous(as_dtype(vecN_initial, st_dtype))
+        m0 = mx.contiguous(as_dtype(scaMinter_initial, st_dtype))
         inputs = [matK, matV, vecF, vecI, c0, n0, m0, params]
     else:
         inputs = [matK, matV, vecF, vecI, params]

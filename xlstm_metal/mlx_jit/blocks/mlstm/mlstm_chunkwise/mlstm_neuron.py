@@ -57,6 +57,7 @@ from .mlstm_projection_cell import mLSTMProjectionCell
 from .mlstm_parallel_kernel_cell import mLSTMParallelKernelCell
 from .mlstm_recurrent_kernel_cell import mLSTMRecurrentKernelCell
 from .mlstm_output_cell import mLSTMOutputCell
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
 
 
 class mLSTMNeuron(nn.Module):
@@ -111,6 +112,7 @@ class mLSTMNeuron(nn.Module):
             compute_dtype: mx.Dtype = mx.float32,
             state_dtype: mx.Dtype = mx.float32,
             force_float32_reductions: bool = True,
+            kernel_backend: str = "auto",
     ):
         super().__init__()
 
@@ -154,6 +156,7 @@ class mLSTMNeuron(nn.Module):
             eps=eps,
             compute_dtype=compute_dtype,
             state_dtype=state_dtype,
+            kernel_backend=kernel_backend,
         )
 
         self.recurrent_kernel = mLSTMRecurrentKernelCell(
@@ -213,11 +216,11 @@ class mLSTMNeuron(nn.Module):
         """
         # === Before: Project to Q/K/V and gates ===
         q, k, v, i_preact, f_preact = self.projection_cell(x)
-        q = mx.array(q, dtype=self.compute_dtype)
-        k = mx.array(k, dtype=self.compute_dtype)
-        v = mx.array(v, dtype=self.compute_dtype)
-        i_preact = mx.array(i_preact, dtype=self.compute_dtype)
-        f_preact = mx.array(f_preact, dtype=self.compute_dtype)
+        q = as_dtype(q, self.compute_dtype)
+        k = as_dtype(k, self.compute_dtype)
+        v = as_dtype(v, self.compute_dtype)
+        i_preact = as_dtype(i_preact, self.compute_dtype)
+        f_preact = as_dtype(f_preact, self.compute_dtype)
 
         use_parallel = self.kernel_mode == "parallel" and self.chunk_size > 0
         B, NH, S, _ = q.shape

@@ -13,6 +13,8 @@ from typing import Tuple, Optional
 
 import mlx.core as mx
 
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
+
 HEADER = """#include <metal_stdlib>
 using namespace metal;
 
@@ -460,15 +462,15 @@ def mlstm_chunkwise_recurrent_fw_C_metal(
     if matC_initial is None:
         matC_initial = mx.zeros((B, NH, DHQK, DHHV), dtype=states_dtype)
     else:
-        matC_initial = mx.contiguous(mx.array(matC_initial, dtype=states_dtype))
+        matC_initial = mx.contiguous(as_dtype(matC_initial, states_dtype))
     if vecN_initial is None:
         vecN_initial = mx.zeros((B, NH, DHQK), dtype=states_dtype)
     else:
-        vecN_initial = mx.contiguous(mx.array(vecN_initial, dtype=states_dtype))
+        vecN_initial = mx.contiguous(as_dtype(vecN_initial, states_dtype))
     if scaMinter_initial is None:
         scaMinter_initial = mx.zeros((B, NH), dtype=states_dtype)
     else:
-        scaMinter_initial = mx.contiguous(mx.array(scaMinter_initial, dtype=states_dtype))
+        scaMinter_initial = mx.contiguous(as_dtype(scaMinter_initial, states_dtype))
     # Track whether caller asked for debug output; allocate buffer only if requested
     dbg_requested = dbg is not None
     if not dbg_requested:

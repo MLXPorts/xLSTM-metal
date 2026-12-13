@@ -155,6 +155,7 @@ class mLSTMBlock(nn.Module):
             sparsity_mask: Optional[mx.array] = None,
             compute_dtype: mx.Dtype = mx.float32,
             state_dtype: mx.Dtype = mx.float32,
+            kernel_backend: str = "auto",
     ) -> None:
         super().__init__()
 
@@ -221,6 +222,7 @@ class mLSTMBlock(nn.Module):
             compute_dtype=compute_dtype,
             state_dtype=state_dtype,
             force_float32_reductions=norm_reduction_force_float32,
+            kernel_backend=kernel_backend,
         )
 
         # Pre-normalization for FFN
@@ -404,6 +406,7 @@ class mLSTMBlock(nn.Module):
             sparsity_mask=sparsity_mask,
             compute_dtype=compute_dtype,
             state_dtype=state_dtype,
+            kernel_backend=overrides.get('kernel_backend', config.get('kernel_backend', 'auto')),
         )
 
     def get_config(self) -> Dict[str, Any]:

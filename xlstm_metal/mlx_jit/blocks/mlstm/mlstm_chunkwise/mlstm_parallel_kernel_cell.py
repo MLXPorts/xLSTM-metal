@@ -77,6 +77,8 @@ from .forward import (
     mlstm_chunkwise_recurrent_fw_C_metal,
     mlstm_chunkwise_parallel_fw_Hintra_metal
 )
+from .mlstm_recurrent_kernel_cell import mlstm_recurrent_step_loop_metal
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
 
 
 class mLSTMParallelKernelCell(nn.Module):
@@ -164,98 +166,132 @@ class mLSTMParallelKernelCell(nn.Module):
         new_state : (C, n, m)
             Final recurrent state (boundary of last chunk).
         """
-        q = mx.array(q, dtype=self.compute_dtype)
-        k = mx.array(k, dtype=self.compute_dtype)
-        v = mx.array(v, dtype=self.compute_dtype)
-        i_preact = mx.array(i_preact, dtype=self.compute_dtype)
-        f_preact = mx.array(f_preact, dtype=self.compute_dtype)
+        q = as_dtype(q, self.compute_dtype)
+        k = as_dtype(k, self.compute_dtype)
+        v = as_dtype(v, self.compute_dtype)
+        i_preact = as_dtype(i_preact, self.compute_dtype)
+        f_preact = as_dtype(f_preact, self.compute_dtype)
 
         B, NH, S, _ = q.shape
+        DHHV = v.shape[3]
 
-        # Extract or initialize state
-        c_initial = mx.array(state[0], dtype=self.state_dtype) if state and state[0] is not None else None
-        n_initial = mx.array(state[1], dtype=self.state_dtype) if state and state[1] is not None else None
-        m_initial = mx.array(state[2], dtype=self.state_dtype) if state and state[2] is not None else None
+        # Extract or initialize state (zero-copy when dtype already matches)
+        c_initial = as_dtype(state[0], self.state_dtype) if state and state[0] is not None else None
+        n_initial = as_dtype(state[1], self.state_dtype) if state and state[1] is not None else None
+        m_initial = as_dtype(state[2], self.state_dtype) if state and state[2] is not None else None
 
-        # Pad sequence to multiple of chunk_size
-        NC = (S + self.chunk_size - 1) // self.chunk_size
+        if S == 0:
+            h_empty = mx.zeros((B, NH, 0, DHHV), dtype=self.compute_dtype)
+            if c_initial is not None:
+                return h_empty, (c_initial, n_initial, m_initial)
+            return h_empty, (
+                mx.zeros((B, NH, self.qk_dim_per_head, DHHV), dtype=self.state_dtype),
+                mx.zeros((B, NH, self.qk_dim_per_head), dtype=self.state_dtype),
+                mx.zeros((B, NH), dtype=self.state_dtype),
+            )
+
+        # Process exact full chunks via chunkwise Metal kernels and any unaligned
+        # remainder S % L via the register-resident recurrent loop so carry state
+        # (C, n, m) is NEVER decayed across phantom zero-padded steps.
         L = self.chunk_size
+        NC = S // L
+        chunk_tokens = NC * L
+        tail_tokens = S - chunk_tokens
 
-        if S % L != 0:
-            pad_len = NC * L - S
-            q = mx.pad(q, [(0, 0), (0, 0), (0, pad_len), (0, 0)])
-            k = mx.pad(k, [(0, 0), (0, 0), (0, pad_len), (0, 0)])
-            v = mx.pad(v, [(0, 0), (0, 0), (0, pad_len), (0, 0)])
-            i_preact = mx.pad(i_preact, [(0, 0), (0, 0), (0, pad_len)])
-            f_preact = mx.pad(f_preact, [(0, 0), (0, 0), (0, pad_len)])
-            S_padded = NC * L
-        else:
-            S_padded = S
+        h_parts = []
+        current_state = (c_initial, n_initial, m_initial) if c_initial is not None else None
 
-        # ===== Phase 1: Recurrent (Inter-chunk states) =====
-        matC_states, vecN_states, scaMinter_states = (
-            mlstm_chunkwise_recurrent_fw_C_metal(
-                matK=k,
-                matV=v,
-                vecF=f_preact,
-                vecI=i_preact,
-                matC_initial=c_initial,
-                vecN_initial=n_initial,
-                scaMinter_initial=m_initial,
+        if NC > 0:
+            if tail_tokens > 0:
+                q_c = q[:, :, :chunk_tokens, :]
+                k_c = k[:, :, :chunk_tokens, :]
+                v_c = v[:, :, :chunk_tokens, :]
+                i_c = i_preact[:, :, :chunk_tokens]
+                f_c = f_preact[:, :, :chunk_tokens]
+            else:
+                q_c, k_c, v_c, i_c, f_c = q, k, v, i_preact, f_preact
+
+            # ===== Phase 1: Recurrent (Inter-chunk states) =====
+            matC_states, vecN_states, scaMinter_states = (
+                mlstm_chunkwise_recurrent_fw_C_metal(
+                    matK=k_c,
+                    matV=v_c,
+                    vecF=f_c,
+                    vecI=i_c,
+                    matC_initial=c_initial,
+                    vecN_initial=n_initial,
+                    scaMinter_initial=m_initial,
+                    NC=NC,
+                    L=L,
+                    state_dtype=self.state_dtype,
+                    backend=self.kernel_backend,
+                )
+            )
+
+            # ===== Phase 2: Parallel (Intra-chunk outputs) =====
+            # Reshape for chunked processing (keep gate cumsum in float32 for stability)
+            vecI_chunked = i_c.reshape(B, NH, NC, L)
+            vecF_chunked = as_dtype(f_c, mx.float32).reshape(B, NH, NC, L)
+
+            # Compute cumulative log forget gates (for intra-chunk) via stable logaddexp
+            zero = mx.array(0.0, dtype=mx.float32)
+            vecF_logsig = mx.negative(mx.logaddexp(zero, mx.negative(vecF_chunked)))
+            vecB = mx.cumsum(vecF_logsig, axis=-1)
+
+            # Query scaling factor
+            qk_scale = as_dtype(self.qk_scale, mx.float32)
+
+            # Parallel kernel (intra-chunk)
+            matHout, vecNout, vecMout = mlstm_chunkwise_parallel_fw_Hintra_metal(
+                matQ=q_c,
+                matK=k_c,
+                matV=v_c,
+                matC_states=matC_states,
+                vecN_states=vecN_states,
+                scaMinter_states=scaMinter_states,
+                vecI=vecI_chunked,
+                vecB=vecB,
                 NC=NC,
                 L=L,
-                state_dtype=self.state_dtype,
+                qk_scale=qk_scale,
+                eps=self.eps,
                 backend=self.kernel_backend,
-                )
-        )
+            )
 
-        # ===== Phase 2: Parallel (Intra-chunk outputs) =====
-        # Reshape for chunked processing (keep gate cumsum in float32 for stability)
-        vecI_chunked = i_preact.reshape(B, NH, NC, L)
-        vecF_chunked = f_preact.astype(mx.float32).reshape(B, NH, NC, L)
+            h_parts.append(as_dtype(matHout, self.compute_dtype))
 
-        # Compute cumulative log forget gates (for intra-chunk) via stable logaddexp
-        zero = mx.array(0.0, dtype=mx.float32)
-        vecF_logsig = mx.negative(mx.logaddexp(zero, mx.negative(vecF_chunked)))
-        vecB = mx.cumsum(vecF_logsig, axis=-1)
+            # Exact boundary state after the last full chunk (zero phantom padding)
+            qk_dim = self.qk_dim_per_head
+            current_state = (
+                matC_states[:, :, -qk_dim:, :],
+                vecN_states[:, :, -qk_dim:],
+                scaMinter_states[:, :, -1],
+            )
 
-        # Query scaling factor
-        qk_scale = mx.array(self.qk_scale, dtype=mx.float32)
+        if tail_tokens > 0:
+            if NC > 0:
+                q_t = q[:, :, chunk_tokens:, :]
+                k_t = k[:, :, chunk_tokens:, :]
+                v_t = v[:, :, chunk_tokens:, :]
+                i_t = i_preact[:, :, chunk_tokens:]
+                f_t = f_preact[:, :, chunk_tokens:]
+            else:
+                q_t, k_t, v_t, i_t, f_t = q, k, v, i_preact, f_preact
 
-        # Parallel kernel (intra-chunk)
-        matHout, vecNout, vecMout = mlstm_chunkwise_parallel_fw_Hintra_metal(
-            matQ=q,
-            matK=k,
-            matV=v,
-            matC_states=matC_states,
-            vecN_states=vecN_states,
-            scaMinter_states=scaMinter_states,
-            vecI=vecI_chunked,
-            vecB=vecB,
-            NC=NC,
-            L=L,
-            qk_scale=qk_scale,
-            eps=self.eps,
-            backend=self.kernel_backend,
-        )
+            h_tail, current_state = mlstm_recurrent_step_loop_metal(
+                q=q_t,
+                k=k_t,
+                v=v_t,
+                i_preact=i_t,
+                f_preact=f_t,
+                state=current_state,
+                eps=self.eps,
+                state_dtype=self.state_dtype,
+            )
+            h_parts.append(as_dtype(h_tail, self.compute_dtype))
 
-        # Unpad if necessary
-        if S != S_padded:
-            matHout = matHout[:, :, :S, :]
-
-        # Cast activations back to compute dtype for downstream layers
-        if matHout.dtype != self.compute_dtype:
-            matHout = mx.array(matHout, dtype=self.compute_dtype)
-
-        # Extract final state (last chunk)
-        qk_dim = self.qk_dim_per_head
-        new_state = (
-            matC_states[:, :, -qk_dim:, :],
-            vecN_states[:, :, -qk_dim:],
-            scaMinter_states[:, :, -1],
-        )
-
-        return matHout, new_state
+        matHout = h_parts[0] if len(h_parts) == 1 else mx.concatenate(h_parts, axis=2)
+        return matHout, current_state
 
 
 __all__ = ['mLSTMParallelKernelCell']

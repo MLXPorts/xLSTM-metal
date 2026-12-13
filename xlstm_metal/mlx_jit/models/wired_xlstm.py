@@ -167,6 +167,7 @@ import mlx.nn as nn
 
 from xlstm_metal.mlx_jit.wiring import AutoWiring, create_auto_wiring
 from xlstm_metal.mlx_jit.utils.config_loader import load_safetensor_shards
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
 from xlstm_metal.mlx_jit.blocks.rms_norm import RMSNormCell
 
 
@@ -276,7 +277,7 @@ class WiredxLSTM(nn.Module):
                 num_embeddings=self.config['vocab_size'],
                 dims=self.config['embedding_dim']
             )
-            self.embedding.weight = mx.array(self.embedding.weight, dtype=self.compute_dtype)
+            self.embedding.weight = as_dtype(self.embedding.weight, self.compute_dtype)
 
             if self.add_embedding_dropout and self.embedding_dropout_prob > 0.0:
                 self.embedding_dropout = nn.Dropout(self.embedding_dropout_prob)
@@ -330,7 +331,7 @@ class WiredxLSTM(nn.Module):
                 output_dims=self.config['vocab_size'],
                 bias=False
             )
-            self.lm_head.weight = mx.array(self.lm_head.weight, dtype=self.compute_dtype)
+            self.lm_head.weight = as_dtype(self.lm_head.weight, self.compute_dtype)
         else:
             self.lm_head = None
 
@@ -340,7 +341,8 @@ class WiredxLSTM(nn.Module):
             self,
             input_ids: mx.array,
             state: Optional[List[Tuple]] = None,
-            return_last_states: bool = False
+            return_last_states: bool = False,
+            last_only: bool = False,
     ) -> Union[mx.array, Tuple[mx.array, List[Tuple]]]:
         """Forward pass through complete language model.
 
@@ -389,6 +391,11 @@ class WiredxLSTM(nn.Module):
             x, block_state = block(x, state[block_idx])
             new_states.append(block_state)
 
+        # When only next-token logits are needed (prefill/decode), slice before
+        # out_norm and lm_head so we don't project S-1 discarded rows.
+        if last_only and x.ndim == 3 and x.shape[1] > 1:
+            x = x[:, -1:, :]
+
         # Output normalization
         if self.out_norm is not None:
             x = self.out_norm(x)
@@ -415,7 +422,7 @@ class WiredxLSTM(nn.Module):
     def _load_weights_from_dict(self, weights_dict: Dict[str, mx.array]):
         """Map safetensors weights to model parameters."""
         def _to_compute(tensor: mx.array) -> mx.array:
-            return mx.array(tensor, dtype=self.compute_dtype)
+            return as_dtype(tensor, self.compute_dtype)
 
         # Load embedding
         if self.embedding is not None and 'backbone.embeddings.weight' in weights_dict:

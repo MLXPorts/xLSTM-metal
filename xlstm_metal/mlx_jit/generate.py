@@ -178,7 +178,8 @@ class xLSTMRunner:
     def forward(
             self,
             input_ids: mx.array,
-            state: Optional[dict] = None
+            state: Optional[dict] = None,
+            last_only: bool = False,
     ) -> tuple[mx.array, dict]:
         """
         Forward pass through the model.
@@ -186,15 +187,18 @@ class xLSTMRunner:
         Args:
             input_ids: Input token IDs [B, S]
             state: Optional state dict for stateful generation
+            last_only: If True, only run out_norm, lm_head, and soft_cap on the
+                final sequence position, returning logits of shape [B, 1, V].
 
         Returns:
-            logits: Output logits [B, S, vocab_size]
+            logits: Output logits [B, S, vocab_size] (or [B, 1, vocab_size] if last_only)
             new_state: Updated state dict
         """
         logits, new_state = self.model(
             input_ids,
             state,
-            return_last_states=True
+            return_last_states=True,
+            last_only=last_only,
         )
 
         # Apply output soft-cap
@@ -205,71 +209,80 @@ class xLSTMRunner:
     def generate_next_token(
             self,
             input_ids: mx.array,
-            temperature: mx.array = mx.array(1.0 ,dtype= mx.float32),
-            top_k: Optional[mx.array] = None,
-            top_p: Optional[mx.array] = None
+            temperature: float | mx.array = 1.0,
+            top_k: Optional[int | mx.array] = None,
+            top_p: Optional[float | mx.array] = None
     ) -> mx.array:
         """
         Generate next token given input token IDs.
 
         Args:
             input_ids: Input token IDs [1, S]
-            temperature: Sampling temperature
+            temperature: Sampling temperature (0.0 for greedy argmax)
             top_k: Top-k sampling (None for no filtering)
-            top_p: Nucleus sampling threshold (None for no filtering)
+            top_p: Nucleus sampling threshold (None or >= 1.0 for no filtering)
 
         Returns:
             Next token ID as an MLX scalar array
         """
-        # Forward pass
-        logits, self.state = self.forward(input_ids, self.state)
+        # Forward pass (only project final position for next-token sampling)
+        logits, self.state = self.forward(input_ids, self.state, last_only=True)
 
         # Get logits for last token
         next_token_logits = logits[0, -1, :]  # [vocab_size]
 
+        # Greedy path when temperature == 0 (avoids division by zero and PRNG work)
+        temp_val = float(temperature.item()) if isinstance(temperature, mx.array) else float(temperature)
+        if temp_val < 0.0:
+            raise ValueError(f"temperature must be >= 0, got {temp_val}")
+        if temp_val == 0.0:
+            return mx.argmax(next_token_logits, axis=-1)
+
         # Apply temperature
-        if temperature != 1.0:
-            next_token_logits /= mx.array(temperature, dtype=next_token_logits.dtype)
+        if temp_val != 1.0:
+            next_token_logits = next_token_logits / mx.array(temp_val, dtype=next_token_logits.dtype)
 
         neg_inf = mx.full(next_token_logits.shape, -mx.inf, dtype=next_token_logits.dtype)
 
-        # Apply top-k filtering
-        if top_k is not None and top_k > 0:
-            k = min(top_k, next_token_logits.shape[-1])
-            topk_values = mx.topk(next_token_logits, k=k)
-            kth_value = mx.min(topk_values)
-            mask = next_token_logits >= kth_value
-            next_token_logits = mx.where(mask, next_token_logits, neg_inf)
+        # Apply top-k filtering (preserves ties at the k-th largest logit)
+        if top_k is not None:
+            k_val = int(top_k.item()) if isinstance(top_k, mx.array) else int(top_k)
+            if k_val > 0 and k_val < next_token_logits.shape[-1]:
+                topk_values = mx.topk(next_token_logits, k=k_val)
+                kth_value = mx.min(topk_values)
+                mask = next_token_logits >= kth_value
+                next_token_logits = mx.where(mask, next_token_logits, neg_inf)
 
-        # Apply top-p (nucleus) filtering
+        # Apply top-p (nucleus) filtering only when explicitly requested (< 1.0)
         if top_p is not None:
-            sorted_indices = mx.argsort(next_token_logits)[::-1]
-            sorted_logits = mx.take(next_token_logits, sorted_indices)
-            sorted_probs = mx.softmax(sorted_logits, axis=-1)
-            cumulative_probs = mx.cumsum(sorted_probs, axis=-1)
+            top_p_val = float(top_p.item()) if isinstance(top_p, mx.array) else float(top_p)
+            if top_p_val < 1.0:
+                sorted_indices = mx.argsort(next_token_logits)[::-1]
+                sorted_logits = mx.take(next_token_logits, sorted_indices)
+                sorted_probs = mx.softmax(sorted_logits, axis=-1)
+                cumulative_probs = mx.cumsum(sorted_probs, axis=-1)
 
-            top_p_tensor = mx.array(top_p, dtype=sorted_probs.dtype)
-            keep_mask_sorted = cumulative_probs <= top_p_tensor
+                top_p_tensor = mx.array(top_p_val, dtype=sorted_probs.dtype)
+                keep_mask_sorted = cumulative_probs <= top_p_tensor
 
-            positions = mx.arange(keep_mask_sorted.shape[0])
-            first_position = positions == 0
-            keep_mask_sorted = mx.where(
-                first_position,
-                mx.ones_like(keep_mask_sorted),
-                keep_mask_sorted
-            )
+                positions = mx.arange(keep_mask_sorted.shape[0])
+                first_position = positions == 0
+                keep_mask_sorted = mx.where(
+                    first_position,
+                    mx.ones_like(keep_mask_sorted),
+                    keep_mask_sorted
+                )
 
-            keep_count = mx.sum(keep_mask_sorted)
-            keep_count = mx.maximum(keep_count, mx.ones_like(keep_count))
-            last_index = keep_count - mx.ones_like(keep_count)
+                keep_count = mx.sum(keep_mask_sorted)
+                keep_count = mx.maximum(keep_count, mx.ones_like(keep_count))
+                last_index = keep_count - mx.ones_like(keep_count)
 
-            threshold = mx.take(sorted_logits, last_index)
-            mask = next_token_logits >= threshold
-            next_token_logits = mx.where(mask, next_token_logits, neg_inf)
+                threshold = mx.take(sorted_logits, last_index)
+                mask = next_token_logits >= threshold
+                next_token_logits = mx.where(mask, next_token_logits, neg_inf)
 
-        # Sample from distribution
-        probs = mx.softmax(next_token_logits, axis=-1)
-        next_token = mx.random.categorical(mx.log(probs))
+        # Sample directly from unnormalized logits via Gumbel-max (no softmax/log round-trip)
+        next_token = mx.random.categorical(next_token_logits)
 
         return next_token
 
