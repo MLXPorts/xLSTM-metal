@@ -327,7 +327,12 @@ class xLSTMRunner:
             input_ids: mx.array,
             temperature: float | mx.array = 1.0,
             top_k: Optional[int | mx.array] = None,
-            top_p: Optional[float | mx.array] = None
+            top_p: Optional[float | mx.array] = None,
+            *,
+            repetition_penalty: float = 1.0,
+            presence_penalty: float = 0.0,
+            frequency_penalty: float = 0.0,
+            token_counts: Optional[dict[int, int]] = None,
     ) -> mx.array:
         """
         Generate next token given input token IDs.
@@ -337,6 +342,10 @@ class xLSTMRunner:
             temperature: Sampling temperature (0.0 for greedy argmax)
             top_k: Top-k sampling (None for no filtering)
             top_p: Nucleus sampling threshold (None or >= 1.0 for no filtering)
+            repetition_penalty: Multiplicative penalty for seen tokens (1.0 disables)
+            presence_penalty: OpenAI additive penalty for any seen token (0.0 disables)
+            frequency_penalty: OpenAI count-scaled penalty for seen tokens (0.0 disables)
+            token_counts: Mapping ``{token_id: occurrences}`` for penalty application
 
         Returns:
             Next token ID as an MLX scalar array
@@ -346,6 +355,29 @@ class xLSTMRunner:
 
         # Get logits for last token
         next_token_logits = logits[0, -1, :]  # [vocab_size]
+
+        # Apply optional repetition / presence / frequency penalties before temperature/sampling
+        rp = float(repetition_penalty)
+        pp = float(presence_penalty)
+        fp = float(frequency_penalty)
+        if rp <= 0.0:
+            raise ValueError(f"repetition_penalty must be > 0, got {rp}")
+        if token_counts and (rp != 1.0 or pp != 0.0 or fp != 0.0):
+            vocab_len = next_token_logits.shape[-1]
+            seen_ids = [tid for tid, cnt in token_counts.items() if cnt > 0 and 0 <= tid < vocab_len]
+            if seen_ids:
+                idx_arr = mx.array(seen_ids, dtype=mx.int32)
+                orig_selected = mx.take(next_token_logits, idx_arr)
+                selected = orig_selected
+                if rp != 1.0:
+                    rp_arr = mx.array(rp, dtype=selected.dtype)
+                    selected = mx.where(selected > 0, selected / rp_arr, selected * rp_arr)
+                if pp != 0.0:
+                    selected = selected - mx.array(pp, dtype=selected.dtype)
+                if fp != 0.0:
+                    cnt_arr = mx.array([token_counts[tid] for tid in seen_ids], dtype=selected.dtype)
+                    selected = selected - mx.array(fp, dtype=selected.dtype) * cnt_arr
+                next_token_logits = next_token_logits.at[idx_arr].add(selected - orig_selected)
 
         # Greedy path when temperature == 0 (avoids division by zero and PRNG work)
         temp_val = float(temperature.item()) if isinstance(temperature, mx.array) else float(temperature)
@@ -410,6 +442,10 @@ class xLSTMRunner:
             top_k: Optional[int] = None,
             top_p: Optional[float] = None,
             stop_tokens: Optional[List[int]] = None,
+            *,
+            repetition_penalty: float = 1.0,
+            presence_penalty: float = 0.0,
+            frequency_penalty: float = 0.0,
     ) -> Iterator[int]:
         """Yield newly generated token IDs one by one until ``max_tokens`` or EOG stop."""
         self.reset_state()
@@ -422,6 +458,10 @@ class xLSTMRunner:
             if stop_tokens is not None
             else set(self.eos_token_ids)
         )
+        track_counts = (
+            repetition_penalty != 1.0 or presence_penalty != 0.0 or frequency_penalty != 0.0
+        )
+        token_counts: dict[int, int] = {}
 
         for _ in range(max_tokens):
             next_token = self.generate_next_token(
@@ -429,8 +469,14 @@ class xLSTMRunner:
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                token_counts=token_counts if track_counts else None,
             )
             token_id = int(next_token.item())
+            if track_counts:
+                token_counts[token_id] = token_counts.get(token_id, 0) + 1
             yield token_id
             if token_id in effective_stop:
                 break
@@ -443,7 +489,11 @@ class xLSTMRunner:
             temperature: float = 1.0,
             top_k: Optional[int] = None,
             top_p: Optional[float] = None,
-            stop_tokens: Optional[List[int]] = None
+            stop_tokens: Optional[List[int]] = None,
+            *,
+            repetition_penalty: float = 1.0,
+            presence_penalty: float = 0.0,
+            frequency_penalty: float = 0.0,
     ) -> List[int]:
         """
         Generate tokens autoregressively.
@@ -468,6 +518,9 @@ class xLSTMRunner:
             top_k=top_k,
             top_p=top_p,
             stop_tokens=stop_tokens,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
         ):
             generated.append(token_id)
         return generated

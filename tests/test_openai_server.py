@@ -15,7 +15,7 @@ import pytest
 
 from tests.test_safetensors_mmap_loader import _write_tiny_xlstm_checkpoint
 from tests.test_tokenizer_settings_and_generation import _make_bytelevel_tokenizer_file
-from xlstm_metal.mlx_jit.server import ServerConfig, xLSTMOpenAIServer
+from xlstm_metal.mlx_jit.server import ServerConfig, _format_plain_transcript, xLSTMOpenAIServer
 
 
 def _build_servable_tiny_checkpoint(root: Path, *, with_chat_template: bool = True) -> None:
@@ -87,6 +87,21 @@ def _build_servable_tiny_checkpoint(root: Path, *, with_chat_template: bool = Tr
         root / "model.safetensors",
         [(k, "F32", tensors[k].shape, tensors[k].tobytes()) for k in sorted(tensors.keys())],
     )
+
+
+@pytest.mark.parametrize(
+    "role_mapping, expected_stops",
+    [
+        (None, ["\nUser:", "\nAssistant:"]),
+        ({"user": "Q", "assistant": "A"}, ["\nQ:", "\nA:"]),
+        ({"stop": "###"}, ["###"]),
+        ({"stop": ""}, []),
+    ],
+)
+def test_plain_transcript_stops_on_either_turn_label(role_mapping, expected_stops):
+    """Template-free checkpoints must stop before starting another turn under either label."""
+    _, stops = _format_plain_transcript([{"role": "user", "content": "hi"}], role_mapping=role_mapping)
+    assert stops == expected_stops
 
 
 def _start_test_server(cfg: ServerConfig):
@@ -238,6 +253,34 @@ def test_openai_server_endpoints_sse_prefix_cache_and_errors(tmp_path):
                 codes = list(ex.map(_hit, range(4)))
             assert codes == [200, 200, 200, 200]
 
+            # 7b. Sampling penalties (repetition / presence / frequency) and server-side max_tokens_cap
+            r_base = client.post(
+                "/v1/completions",
+                json={"model": "tiny-xlstm", "prompt": "Repeat check", "max_tokens": 6, "temperature": 0.0},
+            )
+            assert r_base.status_code == 200
+            r_pen = client.post(
+                "/v1/completions",
+                json={
+                    "model": "tiny-xlstm",
+                    "prompt": "Repeat check",
+                    "max_tokens": 6,
+                    "temperature": 0.0,
+                    "repetition_penalty": 5.0,
+                    "presence_penalty": 1.0,
+                    "frequency_penalty": 0.5,
+                },
+            )
+            assert r_pen.status_code == 200
+            assert r_pen.json()["usage"]["completion_tokens"] <= 6
+
+            # Invalid repetition_penalty <= 0 returns 400
+            r_bad_pen = client.post(
+                "/v1/completions",
+                json={"model": "tiny-xlstm", "prompt": "Repeat check", "repetition_penalty": 0.0},
+            )
+            assert r_bad_pen.status_code == 400
+
             # 8. Error handling (400 invalid params, 404 unknown route)
             r_bad = client.post("/v1/chat/completions", json={"model": "tiny-xlstm", "messages": []})
             assert r_bad.status_code == 400
@@ -251,12 +294,47 @@ def test_openai_server_endpoints_sse_prefix_cache_and_errors(tmp_path):
         thread.join(timeout=5.0)
 
 
+def test_server_max_tokens_cap_and_stop_token_override(tmp_path):
+    """ServerConfig enforces max_tokens_cap, stop_token_ids override, and extra_stop_strings."""
+    _build_servable_tiny_checkpoint(tmp_path)
+    server, thread = _start_test_server(
+        ServerConfig(
+            model_path=str(tmp_path),
+            host="127.0.0.1",
+            port=0,
+            max_tokens_cap=3,
+            stop_token_ids=(0,),
+            extra_stop_strings=("STOP_NOW",),
+        )
+    )
+    try:
+        assert server.engine.stop_token_ids == frozenset({0})
+        with httpx.Client(base_url=server.base_url, timeout=30.0) as client:
+            r = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-xlstm",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "max_completion_tokens": 128000,
+                    "temperature": 0.0,
+                },
+            )
+            assert r.status_code == 200
+            assert r.json()["usage"]["completion_tokens"] <= 3
+    finally:
+        server.close()
+        thread.join(timeout=5.0)
+
+
 def test_serve_cli_help():
     """serve.py --help exits cleanly."""
     proc = subprocess.run([sys.executable, "serve.py", "--help"], capture_output=True, text=True, check=True)
     assert "--model" in proc.stdout
     assert "--port" in proc.stdout
     assert "--chat-template" in proc.stdout
+    assert "--max-tokens-cap" in proc.stdout
+    assert "--stop-token-ids" in proc.stdout
+    assert "--repetition-penalty" in proc.stdout
 
 
 @pytest.mark.skipif(not Path("xlstm_7b_model/config.json").exists(), reason="xlstm_7b_model checkpoint not present")

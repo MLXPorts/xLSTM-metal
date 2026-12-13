@@ -61,6 +61,31 @@ def main() -> None:
         help="Default max_tokens when omitted by client (default: 512)",
     )
     parser.add_argument(
+        "--max-tokens-cap",
+        type=int,
+        default=None,
+        help="Optional hard upper bound on client max_tokens / max_completion_tokens",
+    )
+    parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=1.0,
+        help="Default multiplicative repetition penalty when omitted by client (default: 1.0)",
+    )
+    parser.add_argument(
+        "--stop",
+        action="append",
+        default=[],
+        help="Additional server-side stop string (repeatable, e.g. --stop '\\nUser:')",
+    )
+    parser.add_argument(
+        "--stop-token-ids",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Explicit stop token IDs overriding checkpoint EOG set (e.g. --stop-token-ids 0)",
+    )
+    parser.add_argument(
         "--cache-sessions",
         type=int,
         default=2,
@@ -93,6 +118,10 @@ def main() -> None:
         prefetch=args.prefetch,
         max_workers=args.load_workers,
         default_max_tokens=args.max_tokens,
+        max_tokens_cap=args.max_tokens_cap,
+        default_repetition_penalty=args.repetition_penalty,
+        extra_stop_strings=args.stop,
+        stop_token_ids=args.stop_token_ids,
         cache_sessions=args.cache_sessions,
         cors_origin=args.cors_origin,
     )
@@ -106,7 +135,7 @@ def main() -> None:
 
     print(f"xLSTM-Metal OpenAI API server listening on {server.base_url}")
     print(f"  Model ID:      {server.engine.model_id}")
-    print(f"  Stop tokens:   {sorted(server.engine.runner.eos_token_ids)}")
+    print(f"  Stop tokens:   {sorted(server.engine.stop_token_ids)}")
     print(f"  Chat template: {'yes' if server.engine.has_chat_template else 'no (plain transcript)'}")
     print(f"  Endpoints:     GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health")
 

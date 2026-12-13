@@ -95,7 +95,12 @@ def _format_plain_transcript(
     system_prefix = rm.get("system_prompt", "")
     user_label = rm.get("user", "User")
     assistant_label = rm.get("assistant", "Assistant")
-    stop_marker = rm.get("stop", f"\n{user_label}:")
+    # Base checkpoints continue the transcript pattern with further turns under
+    # either label, so both end the reply. An explicit "stop" replaces both.
+    if "stop" in rm:
+        stops = [rm["stop"]] if rm["stop"] else []
+    else:
+        stops = [f"\n{user_label}:", f"\n{assistant_label}:"]
 
     lines: List[str] = []
     if system_prefix:
@@ -117,7 +122,6 @@ def _format_plain_transcript(
         lines.append(f"{assistant_label}:")
 
     prompt = "\n".join(lines)
-    stops = [stop_marker] if stop_marker else []
     return prompt, stops
 
 
@@ -197,6 +201,10 @@ class ServerConfig:
     prefetch: str = "background"
     max_workers: Optional[int] = None
     default_max_tokens: int = 512
+    max_tokens_cap: Optional[int] = None
+    default_repetition_penalty: float = 1.0
+    extra_stop_strings: List[str] = field(default_factory=list)
+    stop_token_ids: Optional[List[int]] = None
     cache_sessions: int = 2
     cors_origin: str = "*"
 
@@ -218,12 +226,24 @@ class xLSTMAPIEngine:
         model_id: Optional[str] = None,
         chat_template_override: Optional[str] = None,
         default_max_tokens: int = 512,
+        max_tokens_cap: Optional[int] = None,
+        default_repetition_penalty: float = 1.0,
+        extra_stop_strings: Optional[Sequence[str]] = None,
+        stop_token_ids: Optional[Sequence[int]] = None,
         cache_sessions: int = 2,
     ) -> None:
         self.runner = runner
         self.tokenizer = tokenizer
         self.model_id = model_id or Path(runner.model_path).name
         self.default_max_tokens = int(default_max_tokens)
+        self.max_tokens_cap = int(max_tokens_cap) if max_tokens_cap is not None else None
+        self.default_repetition_penalty = float(default_repetition_penalty)
+        self.extra_stop_strings = [s for s in (extra_stop_strings or []) if s]
+        self.stop_token_ids = (
+            frozenset(int(t) for t in stop_token_ids)
+            if stop_token_ids is not None
+            else runner.eos_token_ids
+        )
         self.created = int(time.time())
         self._chat_template_override = chat_template_override
         self._prefix_cache = RecurrentPrefixCache(max_entries=cache_sessions)
@@ -312,6 +332,9 @@ class xLSTMAPIEngine:
         top_k: Optional[int] = None,
         stop_strings: Optional[Sequence[str]] = None,
         seed: Optional[int] = None,
+        repetition_penalty: Optional[float] = None,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
     ) -> Iterator[GenerationChunk]:
         """Enqueue generation on the dedicated MLX worker thread and stream chunks back."""
         if self._closed:
@@ -319,6 +342,17 @@ class xLSTMAPIEngine:
         limit = self.default_max_tokens if max_tokens is None else int(max_tokens)
         if limit < 0:
             raise ValueError(f"max_tokens must be >= 0, got {limit}")
+        if self.max_tokens_cap is not None and limit > self.max_tokens_cap:
+            limit = self.max_tokens_cap
+
+        rp = self.default_repetition_penalty if repetition_penalty is None else float(repetition_penalty)
+        if rp <= 0.0:
+            raise ValueError(f"repetition_penalty must be > 0, got {rp}")
+
+        merged_stops = list(stop_strings or [])
+        for s in self.extra_stop_strings:
+            if s not in merged_stops:
+                merged_stops.append(s)
 
         out_q: "queue.Queue[Any]" = queue.Queue()
         cancel_ev = threading.Event()
@@ -328,8 +362,11 @@ class xLSTMAPIEngine:
             "temperature": temperature,
             "top_p": top_p,
             "top_k": top_k,
-            "stop_strings": list(stop_strings or []),
+            "stop_strings": merged_stops,
             "seed": seed,
+            "repetition_penalty": rp,
+            "presence_penalty": float(presence_penalty),
+            "frequency_penalty": float(frequency_penalty),
         }
         self._job_queue.put((params, out_q, cancel_ev))
         try:
@@ -353,6 +390,9 @@ class xLSTMAPIEngine:
         top_k: Optional[int],
         stop_strings: Sequence[str],
         seed: Optional[int],
+        repetition_penalty: float,
+        presence_penalty: float,
+        frequency_penalty: float,
         cancel_ev: threading.Event,
     ) -> Iterator[GenerationChunk]:
         """Execute generation on the dedicated MLX GPU thread with prefix-state caching."""
@@ -380,8 +420,12 @@ class xLSTMAPIEngine:
         suffix = prepared[matched_len:]
         current_ids = mx.array(suffix, dtype=mx.int32).reshape(1, -1)
 
-        stop_id_set = set(self.runner.eos_token_ids)
+        stop_id_set = set(self.stop_token_ids)
         detok = self.tokenizer.make_detokenizer(skip_special_tokens=True)
+        track_counts = (
+            repetition_penalty != 1.0 or presence_penalty != 0.0 or frequency_penalty != 0.0
+        )
+        token_counts: Dict[int, int] = {}
 
         generated_ids: List[int] = []
         pending = ""
@@ -396,10 +440,16 @@ class xLSTMAPIEngine:
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                token_counts=token_counts if track_counts else None,
             )
             if step_idx == 0:
                 prompt_end_state = _clone_state(self.runner.state)
             tid = int(next_tok.item())
+            if track_counts:
+                token_counts[tid] = token_counts.get(tid, 0) + 1
             generated_ids.append(tid)
             detok.add_token(tid)
             seg = detok.last_segment
@@ -592,7 +642,7 @@ def _make_handler_class(engine: xLSTMAPIEngine, cors_origin: str):
                         "model": engine.model_id,
                         "ready": True,
                         "has_chat_template": engine.has_chat_template,
-                        "eos_token_ids": sorted(engine.runner.eos_token_ids),
+                        "eos_token_ids": sorted(engine.stop_token_ids),
                     },
                 )
                 return
@@ -635,12 +685,23 @@ def _make_handler_class(engine: xLSTMAPIEngine, cors_origin: str):
 
                 raw_max = body.get("max_completion_tokens", body.get("max_tokens"))
                 max_tokens = int(raw_max) if raw_max is not None else engine.default_max_tokens
+                if max_tokens < 0:
+                    raise ValueError(f"max_tokens must be >= 0, got {max_tokens}")
                 temperature = float(body.get("temperature", 0.7))
                 if temperature < 0.0:
                     raise ValueError(f"temperature must be >= 0, got {temperature}")
                 top_p = float(body["top_p"]) if body.get("top_p") is not None else None
                 top_k = int(body["top_k"]) if body.get("top_k") is not None else None
                 seed = int(body["seed"]) if body.get("seed") is not None else None
+                repetition_penalty = (
+                    float(body["repetition_penalty"])
+                    if body.get("repetition_penalty") is not None
+                    else None
+                )
+                if repetition_penalty is not None and repetition_penalty <= 0.0:
+                    raise ValueError(f"repetition_penalty must be > 0, got {repetition_penalty}")
+                presence_penalty = float(body.get("presence_penalty", 0.0))
+                frequency_penalty = float(body.get("frequency_penalty", 0.0))
                 stop_strings = _parse_stop_param(body.get("stop"))
 
                 if is_chat:
@@ -679,6 +740,9 @@ def _make_handler_class(engine: xLSTMAPIEngine, cors_origin: str):
                 top_k=top_k,
                 stop_strings=stop_strings,
                 seed=seed,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
             )
 
             if not stream:
@@ -837,16 +901,22 @@ class xLSTMOpenAIServer:
         handler_cls = _make_handler_class(engine, cors_origin=cors_origin)
         self._httpd = ThreadingHTTPServer((host, int(port)), handler_cls)
         self.host, self.port = self._httpd.server_address[:2]
+        self._serving = False
 
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
     def serve_forever(self) -> None:
-        self._httpd.serve_forever()
+        self._serving = True
+        try:
+            self._httpd.serve_forever()
+        finally:
+            self._serving = False
 
     def shutdown(self) -> None:
-        self._httpd.shutdown()
+        if self._serving:
+            self._httpd.shutdown()
         self._httpd.server_close()
 
     def close(self) -> None:
@@ -871,6 +941,10 @@ class xLSTMOpenAIServer:
             model_id=config.model_id,
             chat_template_override=chat_tpl,
             default_max_tokens=config.default_max_tokens,
+            max_tokens_cap=config.max_tokens_cap,
+            default_repetition_penalty=config.default_repetition_penalty,
+            extra_stop_strings=config.extra_stop_strings,
+            stop_token_ids=config.stop_token_ids,
             cache_sessions=config.cache_sessions,
         )
         return cls(engine, host=config.host, port=config.port, cors_origin=config.cors_origin)

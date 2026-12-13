@@ -206,6 +206,19 @@ def main():
         action="store_true",
         help="Stream decoded tokens incrementally via the checkpoint streaming detokenizer",
     )
+    parser.add_argument(
+        "--stop-token-ids",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Explicit stop token IDs overriding checkpoint EOG set (e.g. --stop-token-ids 0)",
+    )
+    parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=1.0,
+        help="Multiplicative penalty for repeated generated tokens (1.0 disables)",
+    )
 
     args = parser.parse_args()
 
@@ -253,6 +266,8 @@ def main():
                     temperature=args.temperature,
                     top_k=args.top_k,
                     top_p=args.top_p,
+                    stop_tokens=args.stop_token_ids,
+                    repetition_penalty=args.repetition_penalty,
                 ):
                     detok.add_token(tid)
                     seg = detok.last_segment
@@ -272,6 +287,8 @@ def main():
                     temperature=args.temperature,
                     top_k=args.top_k,
                     top_p=args.top_p,
+                    stop_tokens=args.stop_token_ids,
+                    repetition_penalty=args.repetition_penalty,
                 )
                 output = tokenizer.decode(generated_ids)
                 print(output)
@@ -294,6 +311,8 @@ def main():
                         temperature=args.temperature,
                         top_k=args.top_k,
                         top_p=args.top_p,
+                        stop_tokens=args.stop_token_ids,
+                        repetition_penalty=args.repetition_penalty,
                     )
                     output = tokenizer.decode(generated_ids)
                     print(f"Generated: {output}")
