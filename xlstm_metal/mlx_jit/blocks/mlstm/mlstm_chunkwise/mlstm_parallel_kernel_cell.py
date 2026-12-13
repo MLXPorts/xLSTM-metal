@@ -116,6 +116,7 @@ class mLSTMParallelKernelCell(nn.Module):
             eps: float = 1e-6,
             compute_dtype: mx.Dtype = mx.float32,
             state_dtype: mx.Dtype = mx.float32,
+            kernel_backend: str = "auto",
     ):
         super().__init__()
 
@@ -126,6 +127,7 @@ class mLSTMParallelKernelCell(nn.Module):
         self.eps = eps
         self.compute_dtype = compute_dtype
         self.state_dtype = state_dtype
+        self.kernel_backend = kernel_backend
         qk_dim_value = mx.array(qk_dim_per_head, dtype=self.compute_dtype)
         self.qk_scale = mx.divide(mx.array(1.0, dtype=self.compute_dtype), mx.sqrt(qk_dim_value))
 
@@ -203,32 +205,39 @@ class mLSTMParallelKernelCell(nn.Module):
                 NC=NC,
                 L=L,
                 state_dtype=self.state_dtype,
+                backend=self.kernel_backend,
                 )
         )
 
         # ===== Phase 2: Parallel (Intra-chunk outputs) =====
-        # Reshape for chunked processing
+        # Reshape for chunked processing (keep gate cumsum in float32 for stability)
         vecI_chunked = i_preact.reshape(B, NH, NC, L)
-        vecF_chunked = f_preact.reshape(B, NH, NC, L)
+        vecF_chunked = f_preact.astype(mx.float32).reshape(B, NH, NC, L)
 
-        # Compute cumulative log forget gates (for intra-chunk)
-        one = mx.array(1.0, dtype=vecF_chunked.dtype)
-        vecF_logsig = mx.negative(mx.log(mx.add(one, mx.exp(mx.negative(vecF_chunked)))))
+        # Compute cumulative log forget gates (for intra-chunk) via stable logaddexp
+        zero = mx.array(0.0, dtype=mx.float32)
+        vecF_logsig = mx.negative(mx.logaddexp(zero, mx.negative(vecF_chunked)))
         vecB = mx.cumsum(vecF_logsig, axis=-1)
 
         # Query scaling factor
-        qk_scale = mx.array(self.qk_scale, dtype=self.compute_dtype)
+        qk_scale = mx.array(self.qk_scale, dtype=mx.float32)
 
         # Parallel kernel (intra-chunk)
-        matHout, vecNout, vecMout = mlstm_chunkwise_parallel_fw_Hintra_metal(matQ=q,
-                                                                             matK=k,
-                                                                             matV=v,
-                                                                             matC_states=matC_states,
-                                                                             vecN_states=vecN_states,
-                                                                             scaMinter_states=scaMinter_states,
-                                                                             vecI=vecI_chunked,
-                                                                             vecB=vecB, NC=NC, L=L,
-                                                                             qk_scale=qk_scale, eps=self.eps)
+        matHout, vecNout, vecMout = mlstm_chunkwise_parallel_fw_Hintra_metal(
+            matQ=q,
+            matK=k,
+            matV=v,
+            matC_states=matC_states,
+            vecN_states=vecN_states,
+            scaMinter_states=scaMinter_states,
+            vecI=vecI_chunked,
+            vecB=vecB,
+            NC=NC,
+            L=L,
+            qk_scale=qk_scale,
+            eps=self.eps,
+            backend=self.kernel_backend,
+        )
 
         # Unpad if necessary
         if S != S_padded:

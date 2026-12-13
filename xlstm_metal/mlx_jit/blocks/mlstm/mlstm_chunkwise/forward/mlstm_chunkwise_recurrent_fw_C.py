@@ -15,6 +15,10 @@ import mlx.core as mx
 
 HEADER = """#include <metal_stdlib>
 using namespace metal;
+
+inline float logsigmoid_f(float x) {
+    return (x >= 0.0f) ? (-log(1.0f + exp(-x))) : (x - log(1.0f + exp(x)));
+}
 """
 
 RECURRENT_FW_C_SRC = r"""
@@ -161,7 +165,7 @@ RECURRENT_FW_C_SRC = r"""
                 uint f_idx = idx_b_BNH * str_vecFI_B_NH + k * L + (uint)i;
                 float f_val = vecF[f_idx];
                 // logsigmoid(x) = -log(1 + exp(-x))
-                float f_logsig = -log(1.0f + exp(-f_val));
+                float f_logsig = logsigmoid_f(f_val);
 
                 // I gate
                 uint i_idx = idx_b_BNH * str_vecFI_B_NH + k * L + (uint)i;
@@ -170,7 +174,7 @@ RECURRENT_FW_C_SRC = r"""
                 vecA_shared[i] = tail_sum + i_val;
 
                 // For debugging: masked logsig (exclude current, last=0)
-                vecFlogsig_masked_shared[i] = (i < int(L) - 1) ? (-log(1.0f + exp(-vecF[(uint)(i+1) + k*L + idx_b_BNH * str_vecFI_B_NH]))) : 0.0f;
+                vecFlogsig_masked_shared[i] = (i < int(L) - 1) ? logsigmoid_f(vecF[(uint)(i+1) + k*L + idx_b_BNH * str_vecFI_B_NH]) : 0.0f;
 
                 // advance tail sum to include current for next iteration
                 tail_sum += f_logsig;
@@ -197,7 +201,7 @@ RECURRENT_FW_C_SRC = r"""
                 // but simplest is to read F and compute logsig again here
                 uint f_idx = idx_b_BNH * str_vecFI_B_NH + k * L + i;
                 float f_val = vecF[f_idx];
-                scaG_sum += -log(1.0f + exp(-f_val));
+                scaG_sum += logsigmoid_f(f_val);
                 scaAmax_max = fmax(scaAmax_max, vecA_shared[i]);
             }
             
@@ -367,16 +371,47 @@ def mlstm_chunkwise_recurrent_fw_C_metal(
         save_states_every_nth_chunk: int = 1,
         dbg: Optional[mx.array] = None,
         state_dtype: mx.Dtype | None = None,
+        backend: str = "auto",
 ) -> Tuple[mx.array, mx.array, mx.array] | Tuple[mx.array, mx.array, mx.array, mx.array]:
     """
     Metal kernel for recurrent forward computation of mLSTM chunk states.
 
     Returns:
-        matC_states: (B, NH, (NC+1)*DHQK, DHHV)
-        vecN_states: (B, NH, (NC+1)*DHQK)
-        scaMinter_states: (B, NH, NC+1)
+        matC_states: (B, NH, num_saved*DHQK, DHHV)
+        vecN_states: (B, NH, num_saved*DHQK)
+        scaMinter_states: (B, NH, num_saved)
         dbg_out: (L * 3 + 1,) debug buffer
     """
+    if backend == "auto":
+        # Benchmark winner across all head dims and dtypes for Phase 1:
+        # register-resident simdgroup_matrix scales K*abar in registers with zero tg_K staging.
+        backend = "simdgroup"
+    if backend == "mpp":
+        from .mlstm_chunkwise_mpp import mlstm_chunkwise_recurrent_fw_C_mpp
+        return mlstm_chunkwise_recurrent_fw_C_mpp(
+            matK=matK, matV=matV, vecF=vecF, vecI=vecI,
+            matC_initial=matC_initial, vecN_initial=vecN_initial,
+            scaMinter_initial=scaMinter_initial, NC=NC, L=L,
+            save_states_every_nth_chunk=save_states_every_nth_chunk,
+            dbg=dbg, state_dtype=state_dtype,
+        )
+    if backend == "simdgroup":
+        from .mlstm_chunkwise_simdgroup import mlstm_chunkwise_recurrent_fw_C_simdgroup
+        return mlstm_chunkwise_recurrent_fw_C_simdgroup(
+            matK=matK, matV=matV, vecF=vecF, vecI=vecI,
+            matC_initial=matC_initial, vecN_initial=vecN_initial,
+            scaMinter_initial=scaMinter_initial, NC=NC, L=L,
+            save_states_every_nth_chunk=save_states_every_nth_chunk,
+            dbg=dbg, state_dtype=state_dtype,
+        )
+    if backend != "legacy":
+        raise ValueError(f"Unsupported backend '{backend}'; expected 'auto', 'mpp', 'simdgroup', or 'legacy'")
+
+    matK = mx.contiguous(matK)
+    matV = mx.contiguous(matV)
+    vecF = mx.contiguous(vecF)
+    vecI = mx.contiguous(vecI)
+
     B, NH, S, DHQK = matK.shape
     DHHV = matV.shape[3]
 
@@ -392,69 +427,68 @@ def mlstm_chunkwise_recurrent_fw_C_metal(
     params = mx.array([B, NH, S, DHQK, DHHV, NC, L, siz_b_DHQK, siz_b_DHHV,
                        save_states_every_nth_chunk, USE_INITIAL_STATE, USE_DBG], dtype=mx.uint32)
 
-    # Prepare strides buffer (all as if row-contiguous)
-    # For K: (B, NH, S, DHQK) -> strides (NH*S*DHQK, S*DHQK, DHQK, 1)
-    # For V: (B, NH, S, DHHV) -> strides (NH*S*DHHV, S*DHHV, DHHV, 1)
+    num_saved = NC // save_states_every_nth_chunk + 1
+
+    # Prepare strides buffer (per (b, h) slice)
     strides = mx.array([
-        NH * S * DHQK,  # str_matK_B_NH
+        S * DHQK,  # str_matK_B_NH
         DHQK,  # str_matK_S
         1,  # str_matK_DHQK
-        NH * S * DHHV,  # str_matV_B_NH
+        S * DHHV,  # str_matV_B_NH
         DHHV,  # str_matV_S
         1,  # str_matV_DHHV
-        NH * S,  # str_vecFI_B_NH
-        (NC + 1) * DHQK * DHHV,  # str_matCstates_B_NH
+        S,  # str_vecFI_B_NH
+        num_saved * DHQK * DHHV,  # str_matCstates_B_NH
         DHHV,  # str_matCstates_NCDHQK
         1,  # str_matCstates_DHHV
-        (NC + 1) * DHQK,  # str_vecNstates_B_NH
+        num_saved * DHQK,  # str_vecNstates_B_NH
         1,  # str_vecNstates_NCDHQK
-        NC + 1,  # str_scaMinterstates_B_NH
+        num_saved,  # str_scaMinterstates_B_NH
         1,  # str_scaMinterstates_NC
-        NH * DHQK * DHHV,  # str_matCinitial_B_NH
+        DHQK * DHHV,  # str_matCinitial_B_NH
         DHHV,  # str_matCinitial_DHQK
         1,  # str_matCinitial_DHHV
-        NH * DHQK,  # str_vecNinitial_B_NH
+        DHQK,  # str_vecNinitial_B_NH
         1,  # str_vecNinitial_DHQK
-        NH,  # str_scaMinterinitial_B_NH
+        1,  # str_scaMinterinitial_B_NH
     ], dtype=mx.uint32)
 
     # Determine dtype for recurrent states (default to matK dtype if unspecified)
     states_dtype = state_dtype or matK.dtype
 
-    # Allocate output states
-    matC_states = mx.zeros((B, NH, (NC + 1) * DHQK, DHHV), dtype=states_dtype)
-    vecN_states = mx.zeros((B, NH, (NC + 1) * DHQK), dtype=states_dtype)
-    scaMinter_states = mx.zeros((B, NH, NC + 1), dtype=states_dtype)
-
     # Default initial states if not provided
     if matC_initial is None:
         matC_initial = mx.zeros((B, NH, DHQK, DHHV), dtype=states_dtype)
     else:
-        matC_initial = mx.array(matC_initial, dtype=states_dtype)
+        matC_initial = mx.contiguous(mx.array(matC_initial, dtype=states_dtype))
     if vecN_initial is None:
         vecN_initial = mx.zeros((B, NH, DHQK), dtype=states_dtype)
     else:
-        vecN_initial = mx.array(vecN_initial, dtype=states_dtype)
+        vecN_initial = mx.contiguous(mx.array(vecN_initial, dtype=states_dtype))
     if scaMinter_initial is None:
         scaMinter_initial = mx.zeros((B, NH), dtype=states_dtype)
     else:
-        scaMinter_initial = mx.array(scaMinter_initial, dtype=states_dtype)
+        scaMinter_initial = mx.contiguous(mx.array(scaMinter_initial, dtype=states_dtype))
     # Track whether caller asked for debug output; allocate buffer only if requested
     dbg_requested = dbg is not None
     if not dbg_requested:
-        # Allocate a temporary buffer to satisfy kernel signature
-        dbg = mx.zeros((L * 3 + 1,))
+        dbg = mx.zeros((L * 3 + 1,), dtype=mx.float32)
 
-    # Launch pre-compiled kernel: grid over (DHQK/siz_b_DHQK, DHHV/siz_b_DHHV, B*NH)
+    # Launch pre-compiled kernel: grid is total threads in MLX metal_kernel
     num_tiles_DHQK = (DHQK + siz_b_DHQK - 1) // siz_b_DHQK
     num_tiles_DHHV = (DHHV + siz_b_DHHV - 1) // siz_b_DHHV
-    grid = (num_tiles_DHQK, num_tiles_DHHV, B * NH)
+    grid = (num_tiles_DHQK * siz_b_DHHV, num_tiles_DHHV * siz_b_DHQK, B * NH)
     threadgroup = (siz_b_DHHV, siz_b_DHQK, 1)
 
     outputs = _get_kernel()(
         inputs=[matK, matV, vecF, vecI, matC_initial, vecN_initial,
                 scaMinter_initial, params, strides],
-        output_shapes=[matC_states.shape, vecN_states.shape, scaMinter_states.shape, (L * 3 + 1,)],
+        output_shapes=[
+            (B, NH, num_saved * DHQK, DHHV),
+            (B, NH, num_saved * DHQK),
+            (B, NH, num_saved),
+            (L * 3 + 1,),
+        ],
         output_dtypes=[states_dtype, states_dtype, states_dtype, dbg.dtype],
         grid=grid,
         threadgroup=threadgroup,

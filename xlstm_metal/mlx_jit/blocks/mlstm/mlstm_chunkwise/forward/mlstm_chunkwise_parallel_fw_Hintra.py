@@ -67,35 +67,39 @@ PARALLEL_FW_HINTRA_SRC = r"""
     uint str_vecMN_B_NH = strides[15];
     uint str_vecMN_S = strides[16];
 
-    // Initialize vecM states (thread-local) - sized for max tile
-    thread float vecM_old_val[16];
-    thread float vecM_new_val[16];
-    for (uint i = 0; i < 16; ++i) {
-        vecM_old_val[i] = -INFINITY;
-        vecM_new_val[i] = -INFINITY;
+    // Threadgroup-shared vecM states (must be shared across all threads in tile)
+    threadgroup float vecM_old_val[16];
+    threadgroup float vecM_new_val[16];
+    threadgroup float vecB_LQ_val[16];
+    if (tx == 0 && ty < 16) {
+        vecM_old_val[ty] = -INFINITY;
+        vecM_new_val[ty] = -INFINITY;
     }
 
     // Load vecB_LQ and compute gate pointers
     uint vecB_base = idx_b_BNH * str_vecBI_B_NH + idx_b_NC * str_vecBI_NC;
     uint vecI_base = idx_b_BNH * str_vecBI_B_NH + idx_b_NC * str_vecBI_NC;
 
-    thread float vecB_LQ_val[16];
-    for (uint i = tx; i < siz_b_LQ && i < 16; i += siz_b_DHHV) {
-        uint idx = vecB_base + idx_b_LQ * siz_b_LQ + i;
-        vecB_LQ_val[i] = vecB[idx];
+    if (tx == 0 && ty < siz_b_LQ) {
+        uint idx = vecB_base + idx_b_LQ * siz_b_LQ + ty;
+        vecB_LQ_val[ty] = vecB[idx];
     }
 
     // For causal masking
     uint b_q_offset = idx_b_LQ * siz_b_LQ;
 
     // Threadgroup memory - sized for 16x16 tiles (within 32KB limit)
-    // Max usage: ~7 arrays * 16x16 * 4 bytes = ~7KB
     threadgroup float matH_intra_acc[16][16];
     threadgroup float vecN_intra_acc[16];
     threadgroup float matG_tile[16][16];
     threadgroup float matQ_tile[16][16];
     threadgroup float matK_tile[16][16];
     threadgroup float matV_tile[16][16];
+    threadgroup float vecB_LKV[16];
+    threadgroup float vecI_LKV[16];
+    threadgroup float matDtilde[16][16];
+    threadgroup float vecM_ratio[16];
+    threadgroup float matS[16][16];
 
     // Initialize accumulators cooperatively
     if (tx < 16 && ty < 16) {
@@ -165,18 +169,16 @@ PARALLEL_FW_HINTRA_SRC = r"""
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // Load vecB_LKV and vecI_LKV
-        thread float vecB_LKV[16];
-        thread float vecI_LKV[16];
-        for (uint i = tx; i < siz_b_LKV; i += siz_b_DHHV) {
-            uint b_idx = vecB_base + idx_b_LKV * siz_b_LKV + i;
-            uint i_idx = vecI_base + idx_b_LKV * siz_b_LKV + i;
-            vecB_LKV[i] = vecB[b_idx];
-            vecI_LKV[i] = vecI[i_idx];
+        // Load vecB_LKV and vecI_LKV into threadgroup memory
+        if (ty == 0 && tx < siz_b_LKV) {
+            uint b_idx = vecB_base + idx_b_LKV * siz_b_LKV + tx;
+            uint i_idx = vecI_base + idx_b_LKV * siz_b_LKV + tx;
+            vecB_LKV[tx] = vecB[b_idx];
+            vecI_LKV[tx] = vecI[i_idx];
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Compute matDtilde and apply causal mask
-        threadgroup float matDtilde[16][16];  // (siz_b_LQ, siz_b_LKV)
         if (tx < siz_b_LKV && ty < siz_b_LQ) {
             float dtilde = vecB_LQ_val[ty] - vecB_LKV[tx] + vecI_LKV[tx];
 
@@ -193,29 +195,21 @@ PARALLEL_FW_HINTRA_SRC = r"""
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Compute vecM_new (row-wise max of matDtilde)
-        thread float vecM_new_local[16];
-        if (ty < siz_b_LQ) {
+        // Compute vecM_new (row-wise max of matDtilde) and vecM_ratio
+        if (tx == 0 && ty < siz_b_LQ) {
             float row_max = -INFINITY;
             for (uint j = 0; j < siz_b_LKV; ++j) {
                 row_max = fmax(row_max, matDtilde[ty][j]);
             }
-            row_max = fmax(row_max, MINIMUM_MAX_VAL);
             row_max = fmax(vecM_old_val[ty], row_max);
-            vecM_new_local[ty] = row_max;
             vecM_new_val[ty] = row_max;
+            vecM_ratio[ty] = exp(vecM_old_val[ty] - row_max);
         }
-
-        // Compute vecM_ratio
-        thread float vecM_ratio[16];
-        for (uint i = 0; i < siz_b_LQ; ++i) {
-            vecM_ratio[i] = exp(vecM_old_val[i] - vecM_new_local[i]);
-        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Compute matD and matS
-        threadgroup float matS[16][16];  // (siz_b_LQ, siz_b_LKV)
         if (tx < siz_b_LKV && ty < siz_b_LQ) {
-            float d_val = exp(matDtilde[ty][tx] - vecM_new_local[ty]);
+            float d_val = exp(matDtilde[ty][tx] - vecM_new_val[ty]);
             float s_val = matG_tile[ty][tx] * qk_scale * d_val;
             matS[ty][tx] = s_val;
         }
@@ -259,27 +253,24 @@ PARALLEL_FW_HINTRA_SRC = r"""
         }
 
         // Update vecM_old for next iteration
-        for (uint i = 0; i < siz_b_LQ; ++i) {
-            vecM_old_val[i] = vecM_new_val[i];
+        if (tx == 0 && ty < siz_b_LQ) {
+            vecM_old_val[ty] = vecM_new_val[ty];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Compute inter-chunk contribution
-    // Load scaM_inter_km1
     uint scaM_idx = idx_b_BNH * str_scaMinterstates_B_NH + idx_b_NC;
     float scaM_inter_km1_val = scaMinter_states[scaM_idx];
 
-    // Compute vecM_combine
-    thread float vecM_combine_val[16];
-    for (uint i = 0; i < siz_b_LQ; ++i) {
-        vecM_combine_val[i] = fmax(vecB_LQ_val[i] + scaM_inter_km1_val, vecM_new_val[i]);
-    }
-
-    // Compute vecBbar
-    thread float vecBbar_val[16];
-    for (uint i = 0; i < siz_b_LQ; ++i) {
-        vecBbar_val[i] = exp(vecB_LQ_val[i] + scaM_inter_km1_val - vecM_combine_val[i]);
+    threadgroup float vecM_combine_val[16];
+    threadgroup float vecBbar_val[16];
+    threadgroup float vecM_comb_ratio[16];
+    if (tx == 0 && ty < siz_b_LQ) {
+        float mc = fmax(vecB_LQ_val[ty] + scaM_inter_km1_val, vecM_new_val[ty]);
+        vecM_combine_val[ty] = mc;
+        vecBbar_val[ty] = exp(vecB_LQ_val[ty] + scaM_inter_km1_val - mc);
+        vecM_comb_ratio[ty] = exp(vecM_new_val[ty] - mc);
     }
 
     // Accumulators for inter-chunk
@@ -368,10 +359,6 @@ PARALLEL_FW_HINTRA_SRC = r"""
     }
 
     // Combine intra and inter contributions
-    thread float vecM_comb_ratio[16];
-    for (uint i = 0; i < siz_b_LQ; ++i) {
-        vecM_comb_ratio[i] = exp(vecM_new_val[i] - vecM_combine_val[i]);
-    }
 
     // Compute final output
     if (tx < siz_b_DHHV && ty < siz_b_LQ) {
@@ -438,13 +425,14 @@ def mlstm_chunkwise_parallel_fw_Hintra_metal(
         vecB: mx.array,  # (B, NH, NC, L)
         NC: int,
         L: int,
-        qk_scale: float,
+        qk_scale: float | mx.array,
         siz_b_LQ: int = 8,
         siz_b_LKV: int = 8,
         siz_b_DHQK: int = 8,
         siz_b_DHHV: int = 8,
         eps: float = 1e-6,
         minimum_max_val: float = -10.0,
+        backend: str = "auto",
 ) -> Tuple[mx.array, mx.array, mx.array]:
     """
     Metal kernel for parallel forward computation of mLSTM outputs within chunks.
@@ -454,20 +442,55 @@ def mlstm_chunkwise_parallel_fw_Hintra_metal(
         vecNout: (B, NH, S)
         vecMout: (B, NH, S)
     """
+    if backend == "auto":
+        # Benchmark winner for Phase 2: simdgroup_matrix at small head dims (DHQK <= 64),
+        # Metal 4 mpp::tensor_ops cooperative tensors at medium/7B head dims (DHQK > 64).
+        backend = "simdgroup" if matQ.shape[3] <= 64 else "mpp"
+    if backend == "mpp":
+        from .mlstm_chunkwise_mpp import mlstm_chunkwise_parallel_fw_Hintra_mpp
+        return mlstm_chunkwise_parallel_fw_Hintra_mpp(
+            matQ=matQ, matK=matK, matV=matV,
+            matC_states=matC_states, vecN_states=vecN_states,
+            scaMinter_states=scaMinter_states, vecI=vecI, vecB=vecB,
+            NC=NC, L=L, qk_scale=qk_scale, eps=eps,
+        )
+    if backend == "simdgroup":
+        from .mlstm_chunkwise_simdgroup import mlstm_chunkwise_parallel_fw_Hintra_simdgroup
+        return mlstm_chunkwise_parallel_fw_Hintra_simdgroup(
+            matQ=matQ, matK=matK, matV=matV,
+            matC_states=matC_states, vecN_states=vecN_states,
+            scaMinter_states=scaMinter_states, vecI=vecI, vecB=vecB,
+            NC=NC, L=L, qk_scale=qk_scale, eps=eps,
+        )
+    if backend != "legacy":
+        raise ValueError(f"Unsupported backend '{backend}'; expected 'auto', 'mpp', 'simdgroup', or 'legacy'")
+
+    matQ = mx.contiguous(matQ)
+    matK = mx.contiguous(matK)
+    matV = mx.contiguous(matV)
+    matC_states = mx.contiguous(matC_states)
+    vecN_states = mx.contiguous(vecN_states)
+    scaMinter_states = mx.contiguous(scaMinter_states)
+    vecI = mx.contiguous(vecI)
+    vecB = mx.contiguous(vecB)
+
     B, NH, S, DHQK = matQ.shape
     DHHV = matV.shape[3]
 
     # Prepare integer parameters buffer
     params = mx.array([B, NH, S, DHQK, DHHV, NC, L, siz_b_LQ, siz_b_LKV,
                        siz_b_DHQK, siz_b_DHHV], dtype=mx.uint32)
-    scalar_params = mx.array([qk_scale, eps, minimum_max_val], dtype=mx.float32)
-    
-    # Prepare strides
+    scalar_params = mx.concatenate([
+        mx.array(qk_scale, dtype=mx.float32).reshape(1),
+        mx.array([eps, minimum_max_val], dtype=mx.float32),
+    ])
+
+    # Prepare strides (per (b, h) slice)
     strides = mx.array([
-        NH * S * DHQK,  # str_matQK_B_NH
+        S * DHQK,  # str_matQK_B_NH
         DHQK,  # str_matQK_S
         1,  # str_matQK_DHQK
-        NH * S * DHHV,  # str_matHV_B_NH
+        S * DHHV,  # str_matHV_B_NH
         DHHV,  # str_matHV_S
         1,  # str_matHV_DHHV
         (NC + 1) * DHQK * DHHV,  # str_matCstates_B_NH
@@ -476,29 +499,24 @@ def mlstm_chunkwise_parallel_fw_Hintra_metal(
         (NC + 1) * DHQK,  # str_vecNstates_B_NH
         1,  # str_vecNstates_NCDHQK
         NC + 1,  # str_scaMinterstates_B_NH
-        NH * NC * L,  # str_vecBI_B_NH
+        NC * L,  # str_vecBI_B_NH
         L,  # str_vecBI_NC
         1,  # str_vecBI_L
-        NH * S,  # str_vecMN_B_NH
+        S,  # str_vecMN_B_NH
         1,  # str_vecMN_S
     ], dtype=mx.uint32)
 
-    # Allocate outputs
-    matHout = mx.zeros((B, NH, S, DHHV), dtype=matQ.dtype)
-    vecNout = mx.zeros((B, NH, S), dtype=matQ.dtype)
-    vecMout = mx.zeros((B, NH, S), dtype=matQ.dtype)
-
-    # Launch pre-compiled kernel: grid over (DHHV/siz_b_DHHV, L/siz_b_LQ, NC * B*NH)
+    # Launch pre-compiled kernel: grid is total threads in MLX metal_kernel
     num_tiles_DHHV = (DHHV + siz_b_DHHV - 1) // siz_b_DHHV
     num_tiles_LQ = (L + siz_b_LQ - 1) // siz_b_LQ
-    grid = (num_tiles_DHHV, num_tiles_LQ, NC * B * NH)
+    grid = (num_tiles_DHHV * siz_b_DHHV, num_tiles_LQ * siz_b_LQ, NC * B * NH)
     threadgroup = (siz_b_DHHV, siz_b_LQ, 1)
 
     outputs = _get_kernel()(
         inputs=[matQ, matK, matV, matC_states, vecN_states, scaMinter_states,
                 vecI, vecB, scalar_params, params, strides],
-        output_shapes=[matHout.shape, vecNout.shape, vecMout.shape],
-        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        output_shapes=[(B, NH, S, DHHV), (B, NH, S), (B, NH, S)],
+        output_dtypes=[matQ.dtype, mx.float32, mx.float32],
         grid=grid,
         threadgroup=threadgroup,
     )
