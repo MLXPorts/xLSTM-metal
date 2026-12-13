@@ -1,7 +1,12 @@
 # xLSTM-Metal: High-Performance xLSTM for Apple Silicon
 
+[![PyPI version](https://img.shields.io/pypi/v/xlstm-metal.svg)](https://pypi.org/project/xlstm-metal/)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Apple_Silicon-MLX_%2B_Metal-black.svg)](https://github.com/ml-explore/mlx)
+
 Production-ready xLSTM (Extended LSTM) implementation optimized for Apple Silicon using MLX, Metal 4 (`mpp::tensor_ops`) & `simdgroup_matrix` kernels, zero-copy `mmap` safetensors loading, and an OpenAI-compatible HTTP/SSE server.
 
+**PyPI**: https://pypi.org/project/xlstm-metal/  
 **Author**: Sydney Renee (The Solace Project)  
 **Email**: sydney@solace.ofharmony.ai  
 **License**: Apache 2.0
@@ -34,8 +39,7 @@ xlstm-metal serve --model ./xlstm_7b_model --port 8080 --max-tokens-cap 512 --re
 xLSTM-Metal loads safetensors checkpoints via zero-copy `mmap` + `mx.from_dlpack` with automatic configuration and NCPS structure discovery:
 
 ```python
-from xlstm_metal.mlx_jit.generate import xLSTMRunner
-from xlstm_metal.mlx_jit.tokenizer import TokenizerBlock, TokenizerConfig
+from xlstm_metal import TokenizerBlock, TokenizerConfig, xLSTMRunner
 
 # Load a compatible mLSTM checkpoint (zero-copy mmap + background disk prefetch)
 runner = xLSTMRunner("xlstm_7b_model", prefetch="background")
@@ -67,21 +71,22 @@ Non-blocking `asyncio` loading is also supported via `await xLSTMRunner.create_a
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete release history and commit digest. Recent milestones include:
 
+- **PyPI package & installed CLI (`xlstm-metal`):** Published on PyPI (`pip install xlstm-metal` / `uvx xlstm-metal`) with console scripts `xlstm-metal` (`serve`, `generate`, `info`), `xlstm-serve`, `xlstm-generate`, and clean top-level lazy imports (`from xlstm_metal import xLSTMRunner, ...`).
 - **Metal 4 & `simdgroup_matrix` chunkwise kernels (`mlx_jit`):** Competing Metal 4 `mpp::tensor_ops` cooperative-tensor and register-resident `simdgroup_matrix<T, 8, 8>` mLSTM prefill kernels behind an occupancy-aware `auto` selector (`simdgroup` Phase 1 + `mpp` Phase 2 on xLSTM-7B shapes), plus a fused register-resident single-kernel Metal loop for decode (`S = 1`) and short tails (`S < 64`).
 - **Upstream `xlstm-jax` / HuggingFace parity:** Replaced uncentered `MultiHeadRMSNormCell` in `mLSTMOutputCell` with fused register-resident Metal `MultiHeadLayerNormCell` (exact two-pass mean-centered variance, zero WAR races, zero decode latency penalty), separated `norm_eps` from recurrent `eps`, aligned total `qk_dim`/`v_dim` rounding, and added `max_inference_chunksize` streaming for long sequences (`5.445e-7` relative L2 vs HuggingFace `xLSTMBlock` on real `xlstm_7b_model` Block 0 weights).
 - **Zero-copy `mmap` safetensors arena:** Parallel `ThreadPoolExecutor` and non-blocking `asyncio` divide-and-conquer UBC prefetch (`mincore` + `F_RDADVISE` + `pread`), supporting both sharded and single-file `model.safetensors` checkpoints with ~0.15 GiB private RSS on xLSTM-7B.
-- **OpenAI-compatible HTTP/SSE API server (`serve.py`):** Stdlib `ThreadingHTTPServer` serving `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with SSE streaming, disconnect cancellation, a dedicated `xlstm-gpu` MLX worker thread, and constant-memory `RecurrentPrefixCache` (`C, n, m`).
+- **OpenAI-compatible HTTP/SSE API server (`xlstm-metal serve`):** Stdlib `ThreadingHTTPServer` serving `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with SSE streaming, disconnect cancellation, a dedicated `xlstm-gpu` MLX worker thread, and constant-memory `RecurrentPrefixCache` (`C, n, m`).
 - **Checkpoint-driven tokenizer & sampling controls:** Removed hardcoded vocabulary/token defaults; added `TokenizerSettings` (supporting `config.json`, `generation_config.json`, `tokenizer_config.json`, `special_tokens_map.json`, `tokenizer.json`, and `chat_template.jinja`), sparse-vocab-safe streaming BPE/SPM detokenizers, direct-logit no-softmax sampling, and `repetition_penalty` / `presence_penalty` / `frequency_penalty`.
 - **PyTorch MPS (`torch_native`) fixes:** Fixed `SoftCapCell` import, MPS Metal stream synchronization and `storage_offset` handling in `.mm` extensions, 3D `RMSNormCell` reshape, and `F.logsigmoid` stability (`9.537e-7` max abs diff vs HuggingFace `xLSTMBlock` on MPS).
 
-## OpenAI-Compatible API Server (`serve.py`)
+## OpenAI-Compatible API Server (`xlstm-metal serve`)
 
-`serve.py` exposes an OpenAI-compatible HTTP/SSE server using Python's stdlib `ThreadingHTTPServer` (no FastAPI/Uvicorn required), routing MLX work onto a dedicated `xlstm-gpu` worker thread and caching recurrent `(C, n, m)` prefix states across multi-turn conversations:
+`xlstm-metal serve` (also available as `xlstm-serve` or `python serve.py`) exposes an OpenAI-compatible HTTP/SSE server using Python's stdlib `ThreadingHTTPServer` (no FastAPI/Uvicorn required), routing MLX work onto a dedicated `xlstm-gpu` worker thread and caching recurrent `(C, n, m)` prefix states across multi-turn conversations:
 
 ```bash
 # Start server on 127.0.0.1:8080
-python serve.py \
-  --model xlstm_7b_model \
+xlstm-metal serve \
+  --model ./xlstm_7b_model \
   --host 127.0.0.1 \
   --port 8080 \
   --max-tokens-cap 512 \
@@ -110,14 +115,16 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - `xLSTM-7b` is a predominantly pretrained base model with no `chat_template` and an exported `eos_token_id: 2` (`!`) alongside `<|endoftext|>` (`0`). By default, `xLSTM-Metal` honors the checkpoint's declared EOG stop set `[0, 2]`; pass `--stop-token-ids 0` when you want generation to stop only on `<|endoftext|>` (and your stop strings).
 - Use `--max-tokens-cap` and mild `--repetition-penalty` (e.g. `1.1–1.15`) when connecting coding/chat clients (such as OpenCode) that send very large `max_completion_tokens` limits.
 
-## CLI Usage (`generate.py`)
+## CLI Usage (`xlstm-metal`)
+
+All commands below also work via `xlstm-generate` / `xlstm-serve` or `python generate.py` / `python serve.py` from a checkout:
 
 ```bash
 # Basic generation
-python generate.py --model xlstm_7b_model --prompt "Once upon a time"
+xlstm-metal generate --model ./xlstm_7b_model --prompt "Once upon a time"
 
 # Streaming generation with sampling & repetition penalty
-python generate.py --model xlstm_7b_model \
+xlstm-metal generate --model ./xlstm_7b_model \
   --prompt "The future of AI" \
   --max-tokens 200 \
   --temperature 0.7 \
@@ -126,22 +133,22 @@ python generate.py --model xlstm_7b_model \
   --stream
 
 # Override checkpoint stop tokens (stop only on <|endoftext|> ID 0)
-python generate.py --model xlstm_7b_model \
+xlstm-metal generate --model ./xlstm_7b_model \
   --prompt "Congratulations on your graduation" \
   --stop-token-ids 0 \
   --max-tokens 64
 
 # Interactive mode
-python generate.py --model xlstm_7b_model --interactive
+xlstm-metal generate --model ./xlstm_7b_model --interactive
 
 # Header-only model & EOG info (skips loading weight tensors)
-python generate.py --model xlstm_7b_model --info
+xlstm-metal info --model ./xlstm_7b_model
 
 # Control cold-start disk prefetching (background | blocking | none)
-python generate.py --model xlstm_7b_model --prompt "Hello" --prefetch blocking --load-workers 16
+xlstm-metal generate --model ./xlstm_7b_model --prompt "Hello" --prefetch blocking --load-workers 16
 
 # Print NCPS wiring structure
-python generate.py --model xlstm_7b_model --prompt "Test" --show-wiring
+xlstm-metal generate --model ./xlstm_7b_model --prompt "Test" --show-wiring
 ```
 
 ## Architecture
@@ -238,6 +245,8 @@ PYTHONPATH=. python bench/bench_mlstm_kernels.py --sweep
 ├── bench/
 │   └── bench_mlstm_kernels.py           # Metal 4 MPP vs simdgroup_matrix vs MLX benchmark
 ├── xlstm_metal/
+│   ├── __init__.py                      # Version & lazy top-level API exports
+│   ├── cli.py                           # Installed CLI entry points (xlstm-metal, xlstm-serve, xlstm-generate)
 │   ├── mlx_jit/                         # Primary MLX + Metal backend
 │   │   ├── generate.py                  # xLSTMRunner (stateful & streaming generation)
 │   │   ├── server.py                    # OpenAI HTTP/SSE engine & RecurrentPrefixCache
@@ -255,12 +264,13 @@ PYTHONPATH=. python bench/bench_mlstm_kernels.py --sweep
 ### Running Tests
 
 ```bash
-# Run core Metal 4 / simdgroup / HF parity, mmap loader, tokenizer, and OpenAI server suites
+# Run core Metal 4 / simdgroup / HF parity, mmap loader, tokenizer, server, and PyPI packaging suites
 PYTHONPATH=. python run_pytest.py \
   tests/test_mlstm_metal4_vs_simdgroup.py \
   tests/test_safetensors_mmap_loader.py \
   tests/test_tokenizer_settings_and_generation.py \
-  tests/test_openai_server.py -v
+  tests/test_openai_server.py \
+  tests/test_pypi_package.py -v
 
 # Run full pytest discovery
 PYTHONPATH=. python run_pytest.py
