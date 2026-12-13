@@ -89,9 +89,15 @@ compatibility.
 
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Optional
 
 import mlx.core as mx
+
+from .safetensors_mmap import (
+    load_safetensors_mmap,
+    load_safetensors_mmap_async,
+    resolve_safetensors_files,
+)
 
 def _round_up(value: int, multiple_of: int) -> int:
     """Round value up to nearest multiple (matches HuggingFace xLSTMConfig).
@@ -227,43 +233,63 @@ def get_mlstm_config(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def load_safetensor_shards(model_path: str, index_filename: str = "model.safetensors.index.json") -> Dict[str, mx.array]:
-    """Load every safetensor shard in ``model_path`` using ``mx.load``.
+def load_safetensor_shards(
+    model_path: str,
+    index_filename: str = "model.safetensors.index.json",
+    *,
+    use_mmap: bool = True,
+    prefetch: str = "background",
+    max_workers: Optional[int] = None,
+    chunk_bytes: int = 32 * 1024 * 1024,
+    on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+) -> Dict[str, mx.array]:
+    """Load every safetensor shard in ``model_path``.
 
-    Args:
-        model_path: Directory containing model.safetensors.* files
-        index_filename: Name of the HuggingFace shard index (default: model.safetensors.index.json)
+    By default (``use_mmap=True``), opens shards in parallel via zero-copy
+    ``mmap`` + ``mx.from_dlpack`` with divide-and-conquer multi-threaded UBC
+    prefetching (avoiding full-model RAM duplication and cold Metal page-fault
+    stalls). Supports both sharded (``model.safetensors.index.json``) and
+    single-file (``model.safetensors``) checkpoints.
 
-    Returns:
-        Dict mapping tensor names -> MX arrays containing the weights.
-
-    Raises:
-        FileNotFoundError if the index file or shard files are missing.
+    Set ``use_mmap=False`` to use MLX's legacy ``mx.load`` path.
     """
-
-    model_dir = Path(model_path)
-    index_path = model_dir / index_filename
-    if not index_path.exists():
-        raise FileNotFoundError(f"Safetensors index not found: {index_path}")
-
-    with open(index_path) as f:
-        index = json.load(f)
-
-    weight_map = index.get("weight_map", {})
-    shard_files = sorted(set(weight_map.values()))
-    if not shard_files:
-        raise FileNotFoundError(
-            f"No shard entries listed in {index_path}."
+    if use_mmap:
+        tensors, _ = load_safetensors_mmap(
+            model_path,
+            index_filename=index_filename,
+            prefetch=prefetch,
+            max_workers=max_workers,
+            chunk_bytes=chunk_bytes,
+            on_progress=on_progress,
         )
+        return tensors
 
+    shard_paths, _ = resolve_safetensors_files(model_path, index_filename=index_filename)
     tensors: Dict[str, mx.array] = {}
-    for shard in shard_files:
-        shard_path = model_dir / shard
-        if not shard_path.exists():
-            raise FileNotFoundError(f"Shard file missing: {shard_path}")
+    for shard_path in shard_paths:
         shard_data = mx.load(str(shard_path), return_metadata=False)
         tensors.update(shard_data)
+    return tensors
 
+
+async def load_safetensor_shards_async(
+    model_path: str,
+    index_filename: str = "model.safetensors.index.json",
+    *,
+    prefetch: str = "await",
+    max_workers: Optional[int] = None,
+    chunk_bytes: int = 32 * 1024 * 1024,
+    on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+) -> Dict[str, mx.array]:
+    """Non-blocking ``asyncio`` variant of :func:`load_safetensor_shards`."""
+    tensors, _ = await load_safetensors_mmap_async(
+        model_path,
+        index_filename=index_filename,
+        prefetch=prefetch,
+        max_workers=max_workers,
+        chunk_bytes=chunk_bytes,
+        on_progress=on_progress,
+    )
     return tensors
 
 # PyTorch transformers uses xLSTMConfig class with the following structure:

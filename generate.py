@@ -189,23 +189,34 @@ def main():
     parser.add_argument("--wiring-style", choices=["unicode", "ascii"], default="unicode",
                         help="Diagram style when using --show-wiring")
     parser.add_argument("--info", action="store_true", help="Show model info")
+    parser.add_argument(
+        "--prefetch",
+        choices=["background", "blocking", "none"],
+        default="background",
+        help="Parallel disk prefetch mode for cold mmap pages (default: background)",
+    )
+    parser.add_argument(
+        "--load-workers",
+        type=int,
+        default=None,
+        help="Worker threads for divide-and-conquer safetensors ingestion (default: auto)",
+    )
 
     args = parser.parse_args()
 
     if not args.interactive and not args.prompt and not args.info:
         parser.error("Must provide --prompt, --interactive, or --info")
 
-    # Load model
+    # Load model (skip weight payload altogether for --info)
     print(f"Loading model: {args.model}")
     runner = xLSTMRunner(
         args.model,
         show_wiring=args.show_wiring,
         wiring_style=args.wiring_style,
+        load_weights=not args.info,
+        prefetch=args.prefetch,
+        max_workers=args.load_workers,
     )
-
-    # Initialize tokenizer
-    tokenizer_config = TokenizerConfig(model_path=args.model)
-    tokenizer = TokenizerBlock(tokenizer_config)
 
     if args.info:
         info = runner.get_model_info()
@@ -216,6 +227,10 @@ def main():
         print(f"  Heads: {info['num_heads']}")
         print(f"  Chunk size: {info['chunk_size']}")
         return
+
+    # Initialize tokenizer while background prefetch threads warm cold shard pages
+    tokenizer_config = TokenizerConfig(model_path=args.model)
+    tokenizer = TokenizerBlock(tokenizer_config)
 
     if args.interactive:
         print("Interactive mode (Ctrl+C to exit)")

@@ -2,55 +2,45 @@
 """
 Direct safetensors weight loader for xLSTM-7B MAD model.
 
-Loads HuggingFace safetensors directly into WiredMADModel without conversion.
-Uses the canonical match_dict from xlstm-jax.
+Loads HuggingFace safetensors directly into WiredMADModel without copying via
+the zero-copy memory-mapped arena.
 """
 
-import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
-import mlx.core as mx
+from .safetensors_mmap import load_safetensors_mmap
 
 if TYPE_CHECKING:
     from xlstm_metal.mlx_jit.models.wired_xlstm import WiredxLSTM
 
 
-def load_safetensors_into_wired_model(model_dir: str, model: "WiredxLSTM"):
+def load_safetensors_into_wired_model(
+    model_dir: str,
+    model: "WiredxLSTM",
+    *,
+    prefetch: str = "background",
+    max_workers: Optional[int] = None,
+):
     """
     Load xLSTM-7B weights directly from HuggingFace safetensors into the NCPS Wired model.
 
-    Based on xlstm-jax canonical implementation:
-    xlstm_jax/utils/model_param_handling/handle_mlstm_simple.py
-
-    Args:
-        model_dir: Path to HuggingFace model directory with safetensors
-        model: WiredxLSTM instance to load weights into
+    Uses zero-copy ``mmap`` + ``mx.from_dlpack`` bindings with parallel threaded
+    chunk prefetching instead of copying tensors through ``mx.array(...)``.
     """
     model_dir = Path(model_dir)
 
     print(f"Loading weights from HuggingFace safetensors: {model_dir}")
 
-    # Load index
-    index_path = model_dir / "model.safetensors.index.json"
-    with open(index_path) as f:
-        index = json.load(f)
-
-    # Load all shards
-    shard_files = sorted(set(index["weight_map"].values()))
-    print(f"Loading {len(shard_files)} shards...")
-
-    hf_weights = {}
-    for shard_file in shard_files:
-        shard_path = model_dir / shard_file
-        shard_weights = mx.load(str(shard_path))
-        hf_weights.update(shard_weights)
-
-    print(f"Loaded {len(hf_weights)} tensors from safetensors")
+    hf_weights, arena = load_safetensors_mmap(
+        model_dir, prefetch=prefetch, max_workers=max_workers
+    )
+    model._weight_arena = arena
+    print(f"Mapped {len(hf_weights)} tensors across {len(arena.shard_paths)} shard(s) ({arena.zero_copy_count} zero-copy)")
 
     # Load embedding
     if 'backbone.embeddings.weight' in hf_weights and 'embedding' in model.blocks:
-        model.blocks['embedding'].weight = mx.array(hf_weights['backbone.embeddings.weight'])
+        model.blocks['embedding'].weight = hf_weights['backbone.embeddings.weight']
         print(f"✓ Loaded embedding: {hf_weights['backbone.embeddings.weight'].shape}")
 
     # Load blocks
@@ -66,7 +56,6 @@ def load_safetensors_into_wired_model(model_dir: str, model: "WiredxLSTM"):
         block = model.blocks[block_name]
         hf_prefix = f'backbone.blocks.{i}'
 
-        # mLSTM layer weights
         mlstm_mapping = {
             f'{hf_prefix}.mlstm_layer.q.weight': ('xlstm', 'q', 'weight'),
             f'{hf_prefix}.mlstm_layer.k.weight': ('xlstm', 'k', 'weight'),
@@ -82,44 +71,36 @@ def load_safetensors_into_wired_model(model_dir: str, model: "WiredxLSTM"):
         for hf_key, (module, submodule, param) in mlstm_mapping.items():
             if hf_key in hf_weights:
                 target = getattr(getattr(block, module), submodule)
-                setattr(target, param, mx.array(hf_weights[hf_key]))
+                setattr(target, param, hf_weights[hf_key])
 
-        # Multi-head layer norm - keep FLAT shape [NH*DH], don't reshape!
-        # PyTorch transformers uses flat weight, not [NH, DH]
         mhln_key = f'{hf_prefix}.mlstm_layer.multihead_norm.weight'
         if mhln_key in hf_weights:
-            # CRITICAL: Keep flat shape AND create proper copy
-            block.xlstm.multihead_norm.weight = mx.array(hf_weights[mhln_key])
+            block.xlstm.multihead_norm.weight = hf_weights[mhln_key]
 
-        # Norms
         norm_mlstm_key = f'{hf_prefix}.norm_mlstm.weight'
         if norm_mlstm_key in hf_weights:
-            block.xlstm_norm.weight = mx.array(hf_weights[norm_mlstm_key])
+            block.xlstm_norm.weight = hf_weights[norm_mlstm_key]
 
         norm_ffn_key = f'{hf_prefix}.norm_ffn.weight'
         if norm_ffn_key in hf_weights:
-            block.ffn_norm.weight = mx.array(hf_weights[norm_ffn_key])
+            block.ffn_norm.weight = hf_weights[norm_ffn_key]
 
-        # FFN - load separate proj_up_gate and proj_up
         up_gate_key = f'{hf_prefix}.ffn.proj_up_gate.weight'
         up_key = f'{hf_prefix}.ffn.proj_up.weight'
         if up_gate_key in hf_weights and up_key in hf_weights:
-            # Load gate and up projections separately (xLSTM-7B has separate layers)
-            block.ffn.proj_up_gate.weight = mx.array(hf_weights[up_gate_key])  # [10944, 4096]
-            block.ffn.proj_up.weight = mx.array(hf_weights[up_key])  # [10944, 4096]
+            block.ffn.proj_up_gate.weight = hf_weights[up_gate_key]
+            block.ffn.proj_up.weight = hf_weights[up_key]
 
         down_key = f'{hf_prefix}.ffn.proj_down.weight'
         if down_key in hf_weights:
-            block.ffn.proj_down.weight = mx.array(hf_weights[down_key])
+            block.ffn.proj_down.weight = hf_weights[down_key]
 
-    # Load output norm
     if 'backbone.out_norm.weight' in hf_weights and 'out_norm' in model.blocks:
-        model.blocks['out_norm'].weight = mx.array(hf_weights['backbone.out_norm.weight'])
+        model.blocks['out_norm'].weight = hf_weights['backbone.out_norm.weight']
         print(f"✓ Loaded out_norm: {hf_weights['backbone.out_norm.weight'].shape}")
 
-    # Load LM head
     if 'lm_head.weight' in hf_weights and 'lm_head' in model.blocks:
-        model.blocks['lm_head'].weight = mx.array(hf_weights['lm_head.weight'])
+        model.blocks['lm_head'].weight = hf_weights['lm_head.weight']
         print(f"✓ Loaded lm_head: {hf_weights['lm_head.weight'].shape}")
 
     print(f"\n✅ Successfully loaded all pretrained weights from safetensors")

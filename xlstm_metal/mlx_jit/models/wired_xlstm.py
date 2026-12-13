@@ -159,14 +159,21 @@ Logic mirrors torch-native WiredxLSTM for cross-backend compatibility.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Optional, Dict, List, Tuple, Any, Union
+from typing import Callable, Optional, Dict, List, Tuple, Any, Union
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from xlstm_metal.mlx_jit.wiring import AutoWiring, create_auto_wiring
 from xlstm_metal.mlx_jit.utils.config_loader import load_safetensor_shards
+from xlstm_metal.mlx_jit.utils.safetensors_mmap import (
+    PrefetchStats,
+    SafetensorsMmapArena,
+    load_safetensors_mmap,
+    load_safetensors_mmap_async,
+)
 from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
 from xlstm_metal.mlx_jit.blocks.rms_norm import RMSNormCell
 
@@ -237,6 +244,10 @@ class WiredxLSTM(nn.Module):
             compute_dtype: mx.Dtype = mx.float32,
             state_dtype: mx.Dtype = mx.float32,
             norm_reduce_force_float32: bool = True,
+            *,
+            use_mmap: bool = True,
+            prefetch: str = "background",
+            max_workers: Optional[int] = None,
     ):
         super().__init__()
 
@@ -246,6 +257,7 @@ class WiredxLSTM(nn.Module):
         self.compute_dtype = compute_dtype
         self.state_dtype = state_dtype
         self.norm_reduce_force_float32 = norm_reduce_force_float32
+        self._weight_arena: Optional[SafetensorsMmapArena] = None
 
         # Token / embedding metadata from config.json
         self.pad_token_id = self.config.get('pad_token_id')
@@ -259,17 +271,21 @@ class WiredxLSTM(nn.Module):
         self._embeddings_tied = False
 
         # Build architecture from wiring
-        self._build_model()
+        self._build_model(skip_weight_cast=load_weights)
 
         # Optionally load weights
         if load_weights:
-            self.load_pretrained_weights()
+            self.load_pretrained_weights(
+                use_mmap=use_mmap,
+                prefetch=prefetch,
+                max_workers=max_workers,
+            )
 
         # Default to eval() for inference configs to disable dropout noise
         if self.config.get('mode', 'inference') == 'inference':
             self.eval()
 
-    def _build_model(self):
+    def _build_model(self, *, skip_weight_cast: bool = False):
         """Build model architecture from wiring specification."""
         # Embedding layer
         if self.wiring.structure['has_embedding']:
@@ -277,7 +293,8 @@ class WiredxLSTM(nn.Module):
                 num_embeddings=self.config['vocab_size'],
                 dims=self.config['embedding_dim']
             )
-            self.embedding.weight = as_dtype(self.embedding.weight, self.compute_dtype)
+            if not skip_weight_cast:
+                self.embedding.weight = as_dtype(self.embedding.weight, self.compute_dtype)
 
             if self.add_embedding_dropout and self.embedding_dropout_prob > 0.0:
                 self.embedding_dropout = nn.Dropout(self.embedding_dropout_prob)
@@ -331,7 +348,8 @@ class WiredxLSTM(nn.Module):
                 output_dims=self.config['vocab_size'],
                 bias=False
             )
-            self.lm_head.weight = as_dtype(self.lm_head.weight, self.compute_dtype)
+            if not skip_weight_cast:
+                self.lm_head.weight = as_dtype(self.lm_head.weight, self.compute_dtype)
         else:
             self.lm_head = None
 
@@ -410,14 +428,83 @@ class WiredxLSTM(nn.Module):
             return logits, new_states
         return logits
 
-    def load_pretrained_weights(self):
-        """Load pretrained weights from safetensors files."""
+    def load_pretrained_weights(
+            self,
+            *,
+            use_mmap: bool = True,
+            prefetch: str = "background",
+            max_workers: Optional[int] = None,
+            on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+    ):
+        """Load pretrained weights from safetensors files.
+
+        Defaults to zero-copy ``mmap`` + ``mx.from_dlpack`` with multi-threaded
+        divide-and-conquer UBC prefetching.
+        """
         if self.model_dir is None:
             raise ValueError("model_dir must be provided to load weights")
 
-        # Use shared loader to read every shard via mx.load
-        weights = load_safetensor_shards(str(self.model_dir))
+        if self._weight_arena is not None:
+            self._weight_arena.close()
+            self._weight_arena = None
+
+        if use_mmap:
+            weights, arena = load_safetensors_mmap(
+                self.model_dir,
+                prefetch=prefetch,
+                max_workers=max_workers,
+                on_progress=on_progress,
+            )
+            self._weight_arena = arena
+            self._load_weights_from_dict(weights)
+            arena.tensors.clear()
+        else:
+            weights = load_safetensor_shards(str(self.model_dir), use_mmap=False)
+            self._load_weights_from_dict(weights)
+
+    async def load_pretrained_weights_async(
+            self,
+            *,
+            prefetch: str = "await",
+            max_workers: Optional[int] = None,
+            on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+    ) -> Optional[PrefetchStats]:
+        """Non-blocking ``asyncio`` weight loader with parallel shard/chunk ingestion."""
+        if self.model_dir is None:
+            raise ValueError("model_dir must be provided to load weights")
+
+        if self._weight_arena is not None:
+            self._weight_arena.close()
+            self._weight_arena = None
+
+        weights, arena = await load_safetensors_mmap_async(
+            self.model_dir,
+            prefetch=prefetch,
+            max_workers=max_workers,
+            on_progress=on_progress,
+        )
+        self._weight_arena = arena
         self._load_weights_from_dict(weights)
+        arena.tensors.clear()
+        return arena._last_prefetch_stats
+
+    def wait_for_weights(self, timeout: Optional[float] = None) -> Optional[PrefetchStats]:
+        """Wait for any background weight prefetch threads to complete."""
+        if self._weight_arena is None:
+            return None
+        return self._weight_arena.wait_prefetch(timeout=timeout)
+
+    def close(self) -> None:
+        """Stop any background prefetching and release the backing mmap arena."""
+        if self._weight_arena is not None:
+            self._weight_arena.close()
+            self._weight_arena = None
+
+    def __enter__(self) -> "WiredxLSTM":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _load_weights_from_dict(self, weights_dict: Dict[str, mx.array]):
         """Map safetensors weights to model parameters."""
@@ -498,6 +585,41 @@ class WiredxLSTM(nn.Module):
             model_dir=model_dir,
             **kwargs
         )
+
+    @classmethod
+    async def from_pretrained_async(
+            cls,
+            model_dir: Union[str, Path],
+            load_weights: bool = True,
+            *,
+            prefetch: str = "await",
+            max_workers: Optional[int] = None,
+            on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+            **kwargs,
+    ) -> "WiredxLSTM":
+        """Non-blocking ``asyncio`` constructor for :class:`WiredxLSTM`.
+
+        Parses config/wiring off the event loop, constructs the module tree,
+        and binds zero-copy mmap weights with parallel divide-and-conquer
+        chunk prefetching.
+        """
+        model_dir = Path(model_dir)
+        loop = asyncio.get_running_loop()
+        wiring = await loop.run_in_executor(None, lambda: create_auto_wiring(str(model_dir)))
+
+        model = cls(
+            wiring=wiring,
+            load_weights=False,
+            model_dir=model_dir,
+            **kwargs,
+        )
+        if load_weights:
+            await model.load_pretrained_weights_async(
+                prefetch=prefetch,
+                max_workers=max_workers,
+                on_progress=on_progress,
+            )
+        return model
 
     def get_config(self) -> Dict[str, Any]:
         """Return model configuration."""

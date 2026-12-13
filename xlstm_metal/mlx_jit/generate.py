@@ -7,9 +7,10 @@ configuration from the model directory or HuggingFace Hub.
 """
 
 # Use importlib to set the correct path for imports
+import asyncio
 import sys
 from pathlib import Path
-from typing import Optional, List
+from typing import Callable, Optional, List
 
 import mlx.core as mx
 
@@ -44,16 +45,26 @@ class xLSTMRunner:
         MLX:     runner = xLSTMRunner.from_pretrained("NX-AI/xLSTM-7b")
     """
 
-    def __init__(self, model_path: str, show_wiring: bool = False,
-                 wiring_style: str = "unicode"):
+    def __init__(
+            self,
+            model_path: str,
+            show_wiring: bool = False,
+            wiring_style: str = "unicode",
+            *,
+            load_weights: bool = True,
+            use_mmap: bool = True,
+            prefetch: str = "background",
+            max_workers: Optional[int] = None,
+    ):
         """
         Initialize xLSTM runner from model directory.
 
         Args:
             model_path: Path to model directory containing config.json and weights
-
-        The model configuration is loaded automatically from config.json,
-        eliminating the need for hardcoded model size parameters.
+            load_weights: Set False for fast metadata-only inspection (e.g. ``--info``)
+            use_mmap: Zero-copy ``mmap`` + ``mx.from_dlpack`` weight binding (default True)
+            prefetch: ``'background'``, ``'blocking'``, or ``'none'`` for cold-page warming
+            max_workers: Thread count for divide-and-conquer shard/chunk ingestion
         """
         self.model_path = Path(model_path)
 
@@ -89,11 +100,14 @@ class xLSTMRunner:
         print("Creating WiredxLSTM model...")
         self.model = WiredxLSTM(
             wiring=self.wiring,
-            load_weights=True,
+            load_weights=load_weights,
             model_dir=self.model_path,
             compute_dtype=self.compute_dtype,
             state_dtype=self.state_dtype,
             norm_reduce_force_float32=self.norm_reduce_force_float32,
+            use_mmap=use_mmap,
+            prefetch=prefetch,
+            max_workers=max_workers,
         )
         self.model.eval()
 
@@ -103,13 +117,87 @@ class xLSTMRunner:
         self.state = None
 
     @classmethod
+    async def create_async(
+            cls,
+            model_path: str,
+            show_wiring: bool = False,
+            wiring_style: str = "unicode",
+            *,
+            load_weights: bool = True,
+            prefetch: str = "await",
+            max_workers: Optional[int] = None,
+            on_progress: Optional[Callable[[int, int, int, int], None]] = None,
+    ) -> "xLSTMRunner":
+        """Non-blocking ``asyncio`` factory for :class:`xLSTMRunner`.
+
+        Runs config/wiring discovery off the event loop and binds zero-copy
+        mmap weights with parallel divide-and-conquer chunk prefetching.
+        """
+        loop = asyncio.get_running_loop()
+        path = Path(model_path)
+        config = await loop.run_in_executor(None, lambda: load_config(str(path)))
+        wiring = await loop.run_in_executor(None, lambda: create_auto_wiring(str(path), config))
+        if show_wiring:
+            wiring.print_diagram(include_sensory=False, style=wiring_style)
+
+        runner = object.__new__(cls)
+        runner.model_path = path
+        runner.config = config
+        runner.compute_dtype = resolve_dtype(config.get('torch_dtype', 'float32'))
+        runner.state_dtype = resolve_dtype(config.get('inference_state_dtype'))
+        runner.norm_reduce_force_float32 = config.get('norm_reduction_force_float32', True)
+        runner.embedding_dim = config['embedding_dim']
+        runner.num_heads = config['num_heads']
+        runner.num_blocks = config['num_blocks']
+        runner.vocab_size = config['vocab_size']
+        runner.output_logit_soft_cap = config['output_logit_soft_cap']
+        runner.pad_token_id = config.get('pad_token_id')
+        runner.bos_token_id = config.get('bos_token_id')
+        runner.eos_token_id = config.get('eos_token_id')
+        runner.force_bos_token_insert = config.get('force_bos_token_insert', False)
+        runner.default_stop_tokens = (
+            [runner.eos_token_id] if runner.eos_token_id is not None else None
+        )
+        runner.wiring = wiring
+        runner.model = WiredxLSTM(
+            wiring=wiring,
+            load_weights=False,
+            model_dir=path,
+            compute_dtype=runner.compute_dtype,
+            state_dtype=runner.state_dtype,
+            norm_reduce_force_float32=runner.norm_reduce_force_float32,
+        )
+        if load_weights:
+            await runner.model.load_pretrained_weights_async(
+                prefetch=prefetch,
+                max_workers=max_workers,
+                on_progress=on_progress,
+            )
+        runner.model.eval()
+        runner.state = None
+        return runner
+
+    def wait_for_weights(self, timeout: Optional[float] = None):
+        """Wait for any in-flight background weight prefetching to complete."""
+        return self.model.wait_for_weights(timeout=timeout)
+
+    def close(self) -> None:
+        """Release any backing mmap arena and stop background prefetch threads."""
+        self.model.close()
+
+    @classmethod
     def from_pretrained(
             cls,
             model_id: str,
             cache_dir: Optional[str] = None,
             force_download: bool = False,
             show_wiring: bool = False,
-            wiring_style: str = "unicode"
+            wiring_style: str = "unicode",
+            *,
+            load_weights: bool = True,
+            use_mmap: bool = True,
+            prefetch: str = "background",
+            max_workers: Optional[int] = None,
     ):
         """
         Load xLSTM model from HuggingFace Hub or local directory.
@@ -143,7 +231,15 @@ class xLSTMRunner:
         # Check if it's a local path
         if model_path.exists():
             print(f"Loading from local directory: {model_id}")
-            return cls(model_id, show_wiring=show_wiring, wiring_style=wiring_style)
+            return cls(
+                model_id,
+                show_wiring=show_wiring,
+                wiring_style=wiring_style,
+                load_weights=load_weights,
+                use_mmap=use_mmap,
+                prefetch=prefetch,
+                max_workers=max_workers,
+            )
 
         # Try to download from HuggingFace Hub
         try:
@@ -157,7 +253,15 @@ class xLSTMRunner:
                 allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt"]
             )
             print(f"✓ Model downloaded to: {downloaded_path}")
-            return cls(downloaded_path, show_wiring=show_wiring, wiring_style=wiring_style)
+            return cls(
+                downloaded_path,
+                show_wiring=show_wiring,
+                wiring_style=wiring_style,
+                load_weights=load_weights,
+                use_mmap=use_mmap,
+                prefetch=prefetch,
+                max_workers=max_workers,
+            )
 
         except ImportError:
             raise ImportError(

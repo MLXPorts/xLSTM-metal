@@ -155,15 +155,18 @@ def analyze_safetensors_structure(model_dir: str) -> Dict[str, any]:
     model_path = Path(model_dir)
     index_path = model_path / "model.safetensors.index.json"
 
-    if not index_path.exists():
-        raise FileNotFoundError(f"Safetensors index not found: {index_path}")
+    if index_path.exists():
+        with open(index_path) as f:
+            index = json.load(f)
+        weight_keys = list(index['weight_map'].keys())
+    else:
+        from xlstm_metal.mlx_jit.utils.safetensors_mmap import inspect_safetensors_checkpoint
 
-    with open(index_path) as f:
-        index = json.load(f)
+        descriptors = inspect_safetensors_checkpoint(model_path)
+        weight_keys = list(descriptors.keys())
 
     # Analyze structure
     block_structure: Dict[int, set] = defaultdict(set)
-    weight_keys = list(index['weight_map'].keys())
 
     for key in weight_keys:
         if key.startswith('backbone.blocks.'):
