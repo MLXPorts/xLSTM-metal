@@ -11,6 +11,7 @@ import pytest
 
 from tests.parity.canonical_reference import (
     canonical_mlstm_recurrent_sequence,
+    canonical_multihead_layernorm,
     canonical_multihead_rmsnorm,
     canonical_rmsnorm,
     canonical_soft_cap,
@@ -28,7 +29,11 @@ from xlstm_metal.mlx_jit.blocks.mlstm.mlstm_chunkwise.mlstm_recurrent_kernel_cel
     mLSTMRecurrentKernelCell,
     mlstm_recurrent_step_loop_metal,
 )
-from xlstm_metal.mlx_jit.blocks.rms_norm import MultiHeadRMSNormCell, RMSNormCell
+from xlstm_metal.mlx_jit.blocks.rms_norm import (
+    MultiHeadLayerNormCell,
+    MultiHeadRMSNormCell,
+    RMSNormCell,
+)
 from xlstm_metal.mlx_jit.blocks.soft_cap.softcap import SoftCapCell
 from xlstm_metal.mlx_jit.generate import xLSTMRunner
 from xlstm_metal.mlx_jit.models.wired_xlstm import WiredxLSTM
@@ -533,3 +538,213 @@ def test_legacy_kernel_threadgroup_bounds_guard():
             cs, ns, ms, i_p[:, :, :64].reshape(B, NH, 1, 64), vecB,
             1, 64, DHQK ** -0.5, siz_b_LQ=32, backend="legacy"
         )
+
+
+@pytest.mark.parametrize(
+    "dtype,tol",
+    [(mx.float32, 1e-5), (mx.float16, 5e-3), (mx.bfloat16, 5e-2)],
+)
+@pytest.mark.parametrize("nh,dh", [(4, 37), (8, 64), (8, 512), (4, 1536)])
+def test_multihead_layernorm_parity_and_cancellation(dtype, tol, nh, dh):
+    """Fused MultiHeadLayerNormCell matches canonical per-head LayerNorm across all 3 Metal paths."""
+    rng = np.random.default_rng(7)
+    B, S = 2, 5
+    x_np = (3.5 + 0.6 * rng.standard_normal((B, S, nh, dh))).astype(np.float32)
+    w_np = (1.0 + 0.2 * rng.standard_normal((nh * dh,))).astype(np.float32)
+
+    for use_weight in (True, False):
+        cell = MultiHeadLayerNormCell(
+            num_heads=nh,
+            head_dim=dh,
+            eps=1e-6,
+            force_float32_reductions=True,
+            use_weight=use_weight,
+            param_dtype=dtype,
+        )
+        if use_weight:
+            cell.weight = mx.array(w_np, dtype=dtype)
+
+        x_bm = mx.array(x_np, dtype=dtype)
+        x_hm = mx.array(x_np.transpose(0, 2, 1, 3), dtype=dtype)
+        y_bm = cell(x_bm, head_major=False)
+        y_hm = cell(x_hm, head_major=True)
+        mx.eval(y_bm, y_hm)
+
+        ref = canonical_multihead_layernorm(
+            np.array(x_bm.astype(mx.float32)),
+            1e-6,
+            np.array(cell.weight.astype(mx.float32)) if use_weight else None,
+        )
+        y_bm_np = np.array(y_bm.astype(mx.float32))
+        y_hm_np = np.array(y_hm.astype(mx.float32))
+        assert np.array_equal(y_bm_np, y_hm_np), "head_major=True/False must be bit-identical"
+        assert float(np.max(np.abs(y_bm_np - ref))) < tol
+
+    # Constant head must center to exact 0.0 (two-pass centered variance, zero cancellation)
+    if dtype == mx.float32 and dh == 512:
+        cell = MultiHeadLayerNormCell(num_heads=nh, head_dim=dh, eps=1e-6)
+        x_const = mx.full((1, nh, 4, dh), 1000.0, dtype=mx.float32)
+        y_const = cell(x_const, head_major=True)
+        mx.eval(y_const)
+        assert float(np.max(np.abs(np.array(y_const)))) == 0.0
+
+
+def test_full_mlstm_block_vs_hf_transformers():
+    """Full mLSTMBlock matches HuggingFace xLSTMBlock on unaligned prefill, S=1 decode, and distinct norm_eps."""
+    torch = pytest.importorskip("torch")
+    xlstm_cfg_mod = pytest.importorskip("transformers.models.xlstm.configuration_xlstm")
+    xlstm_mod = pytest.importorskip("transformers.models.xlstm.modeling_xlstm")
+    xLSTMConfig = xlstm_cfg_mod.xLSTMConfig
+    xLSTMBlock = xlstm_mod.xLSTMBlock
+
+    rng = np.random.default_rng(42)
+    B, S, D, NH = 1, 100, 512, 4
+    mapping = {
+        "norm_mlstm.weight": "norm_mlstm.weight",
+        "mlstm_layer.q.weight": "mlstm_cell.projection_cell.q_proj.weight",
+        "mlstm_layer.k.weight": "mlstm_cell.projection_cell.k_proj.weight",
+        "mlstm_layer.v.weight": "mlstm_cell.projection_cell.v_proj.weight",
+        "mlstm_layer.igate_preact.weight": "mlstm_cell.projection_cell.igate_proj.weight",
+        "mlstm_layer.igate_preact.bias": "mlstm_cell.projection_cell.igate_proj.bias",
+        "mlstm_layer.fgate_preact.weight": "mlstm_cell.projection_cell.fgate_proj.weight",
+        "mlstm_layer.fgate_preact.bias": "mlstm_cell.projection_cell.fgate_proj.bias",
+        "mlstm_layer.ogate_preact.weight": "mlstm_cell.output_cell.ogate_proj.weight",
+        "mlstm_layer.multihead_norm.weight": "mlstm_cell.output_cell.norm.weight",
+        "mlstm_layer.out_proj.weight": "mlstm_cell.output_cell.out_proj.weight",
+        "norm_ffn.weight": "norm_ffn.weight",
+        "ffn.proj_up_gate.weight": "ffn_proj_up_gate.weight",
+        "ffn.proj_up.weight": "ffn_proj_up.weight",
+        "ffn.proj_down.weight": "ffn_proj_down.weight",
+    }
+
+    for norm_eps, eps, seq_len in [(1e-6, 1e-6, S), (1e-2, 1e-6, 12)]:
+        hf_cfg = xLSTMConfig(
+            vocab_size=128,
+            hidden_size=D,
+            embedding_dim=D,
+            num_heads=NH,
+            num_blocks=1,
+            qk_dim_factor=0.5,
+            v_dim_factor=1.0,
+            ffn_proj_factor=2.6667,
+            ffn_round_up_to_multiple_of=64,
+            gate_soft_cap=15.0,
+            norm_eps=norm_eps,
+            eps=eps,
+            use_bias=False,
+            chunk_size=64,
+            chunkwise_kernel="chunkwise--native_autograd",
+            sequence_kernel="native_sequence__native",
+            step_kernel="native",
+            mode="inference",
+            return_last_states=True,
+        )
+        hf_block = xLSTMBlock(hf_cfg).eval()
+        with torch.no_grad():
+            hf_block.mlstm_layer.multihead_norm.weight.copy_(
+                torch.from_numpy((1.0 + 0.3 * rng.standard_normal((D,))).astype(np.float32))
+            )
+            hf_block.mlstm_layer.igate_preact.bias.copy_(
+                torch.from_numpy(rng.uniform(-3.0, 1.0, size=(NH,)).astype(np.float32))
+            )
+            hf_block.mlstm_layer.fgate_preact.bias.copy_(
+                torch.from_numpy(rng.uniform(1.0, 5.0, size=(NH,)).astype(np.float32))
+            )
+
+        mlx_block = mLSTMBlock(
+            block_index=0,
+            embedding_dim=D,
+            num_heads=NH,
+            qk_dim_factor=0.5,
+            v_dim_factor=1.0,
+            gate_soft_cap=15.0,
+            ffn_proj_factor=2.6667,
+            ffn_round_up_to_multiple_of=64,
+            chunk_size=64,
+            norm_eps=norm_eps,
+            eps=eps,
+            use_bias=False,
+            compute_dtype=mx.float32,
+            state_dtype=mx.float32,
+        )
+        hf_sd = hf_block.state_dict()
+        mlx_block.load_weights(
+            [(mlx_k, mx.array(hf_sd[hf_k].detach().cpu().numpy(), dtype=mx.float32)) for hf_k, mlx_k in mapping.items()],
+            strict=False,
+        )
+
+        # Strongly biased mean (+2.5) so uncentered RMSNorm would diverge massively
+        x_np = (2.5 + 0.3 * rng.standard_normal((B, seq_len, D))).astype(np.float32)
+        with torch.no_grad():
+            y_hf, (c_hf, n_hf, m_hf) = hf_block(torch.from_numpy(x_np))
+        y_mlx, (c_mlx, n_mlx, m_mlx) = mlx_block(mx.array(x_np))
+        mx.eval(y_mlx, c_mlx, n_mlx, m_mlx)
+
+        assert float(np.max(np.abs(np.array(y_mlx) - y_hf.numpy()))) < 1e-4
+        assert float(np.max(np.abs(np.array(c_mlx) - c_hf.numpy()))) < 1e-4
+        assert float(np.max(np.abs(np.array(n_mlx) - n_hf.numpy()))) < 1e-4
+        assert float(np.max(np.abs(np.array(m_mlx).reshape(-1) - m_hf.reshape(-1).numpy()))) < 1e-4
+
+        if seq_len == S:
+            x1_np = (2.5 + 0.3 * rng.standard_normal((B, 1, D))).astype(np.float32)
+            with torch.no_grad():
+                y1_hf, st1_hf = hf_block(torch.from_numpy(x1_np), state=(c_hf, n_hf, m_hf))
+            y1_mlx, st1_mlx = mlx_block(mx.array(x1_np), state=(c_mlx, n_mlx, m_mlx))
+            mx.eval(y1_mlx, *st1_mlx)
+            assert float(np.max(np.abs(np.array(y1_mlx) - y1_hf.numpy()))) < 1e-4
+            assert float(np.max(np.abs(np.array(st1_mlx[0]) - st1_hf[0].numpy()))) < 1e-4
+            assert float(np.max(np.abs(np.array(st1_mlx[1]) - st1_hf[1].numpy()))) < 1e-4
+            assert float(np.max(np.abs(np.array(st1_mlx[2]).reshape(-1) - st1_hf[2].reshape(-1).numpy()))) < 1e-4
+
+
+def test_wired_xlstm_max_inference_chunksize_parity(tmp_path):
+    """Streaming blocks by max_inference_chunksize matches single-shot forward exactly."""
+    index = {
+        "weight_map": {
+            "backbone.embeddings.weight": "model.safetensors",
+            "backbone.blocks.0.mlstm_layer.q.weight": "model.safetensors",
+            "backbone.blocks.0.ffn.proj_up.weight": "model.safetensors",
+            "backbone.blocks.0.norm_mlstm.weight": "model.safetensors",
+            "backbone.blocks.0.norm_ffn.weight": "model.safetensors",
+            "backbone.out_norm.weight": "model.safetensors",
+            "lm_head.weight": "model.safetensors",
+        }
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    cfg = {
+        "vocab_size": 32,
+        "embedding_dim": 64,
+        "num_heads": 2,
+        "num_blocks": 1,
+        "qk_dim_factor": 0.5,
+        "v_dim_factor": 1.0,
+        "chunk_size": 16,
+        "eps": 1e-6,
+        "norm_eps": 1e-6,
+        "gate_soft_cap": 15.0,
+        "output_logit_soft_cap": 30.0,
+        "ffn_proj_factor": 2.0,
+        "ffn_round_up_to_multiple_of": 32,
+        "mode": "inference",
+        "max_inference_chunksize": 0,
+    }
+    mx.random.seed(99)
+    wiring = AutoWiring(str(tmp_path), config=cfg)
+    model = WiredxLSTM(wiring=wiring, load_weights=False, compute_dtype=mx.float32, state_dtype=mx.float32)
+    ids = mx.array([[(i * 7 + 3) % 32 for i in range(40)]], dtype=mx.int32)
+    mx.eval(model.parameters(), ids)
+
+    logits_un, st_un = model(ids, return_last_states=True, last_only=False)
+    logits_un_last, _ = model(ids, return_last_states=True, last_only=True)
+    mx.eval(logits_un, logits_un_last, *st_un[0])
+
+    model.config["max_inference_chunksize"] = 16
+    logits_ch, st_ch = model(ids, return_last_states=True, last_only=False)
+    logits_ch_last, st_ch_last = model(ids, return_last_states=True, last_only=True)
+    mx.eval(logits_ch, logits_ch_last, *st_ch[0], *st_ch_last[0])
+
+    np.testing.assert_allclose(np.array(logits_ch), np.array(logits_un), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(logits_ch_last), np.array(logits_un_last), rtol=1e-5, atol=1e-5)
+    for a, b, c in zip(st_un[0], st_ch[0], st_ch_last[0]):
+        np.testing.assert_allclose(np.array(b), np.array(a), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.array(c), np.array(a), rtol=1e-5, atol=1e-5)

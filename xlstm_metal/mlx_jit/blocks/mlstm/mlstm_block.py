@@ -223,6 +223,7 @@ class mLSTMBlock(nn.Module):
             chunk_size=chunk_size,
             use_bias=use_bias,
             eps=eps,
+            norm_eps=norm_eps,
             gate_soft_cap=gate_soft_cap,
             compute_dtype=compute_dtype,
             state_dtype=state_dtype,

@@ -113,6 +113,7 @@ class mLSTMNeuron(nn.Module):
             state_dtype: mx.Dtype = mx.float32,
             force_float32_reductions: bool = True,
             kernel_backend: str = "auto",
+            norm_eps: Optional[float] = None,
     ):
         super().__init__()
 
@@ -123,6 +124,7 @@ class mLSTMNeuron(nn.Module):
         self.chunk_size = chunk_size
         self.kernel_mode = kernel_mode
         self.eps = eps
+        self.norm_eps = eps if norm_eps is None else norm_eps
         self.compute_dtype = compute_dtype
         self.state_dtype = state_dtype
         self.force_float32_reductions = force_float32_reductions
@@ -174,7 +176,7 @@ class mLSTMNeuron(nn.Module):
             num_heads=num_heads,
             v_dim_per_head=v_dim_per_head,
             use_bias=use_bias,
-            eps=eps,
+            eps=self.norm_eps,
             force_float32_reductions=force_float32_reductions,
             param_dtype=compute_dtype,
         )

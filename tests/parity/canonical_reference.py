@@ -56,6 +56,35 @@ def canonical_multihead_rmsnorm(
     return flattened
 
 
+def canonical_multihead_layernorm(
+    values: np.ndarray,
+    eps: float,
+    weight: np.ndarray | None = None,
+) -> np.ndarray:
+    """Per-head mean-centered LayerNorm followed by flattening.
+
+    Mirrors upstream xlstm-jax and HuggingFace ``xLSTMMultiHeadLayerNorm``.
+
+    Args:
+        values: Array shaped [B, S, NH, DH].
+        eps: Numerical stability epsilon.
+        weight: Optional flat [NH*DH] scale parameter applied after flattening.
+    Returns:
+        Flattened array [B, S, NH*DH] after per-head LayerNorm.
+    """
+    eps = float(eps)
+    x = values.astype(np.float32)
+    mean = np.mean(x, axis=-1, keepdims=True)
+    centered = x - mean
+    variance = np.mean(centered * centered, axis=-1, keepdims=True)
+    normalized = centered / np.sqrt(variance + eps)
+    B, S, NH, DH = normalized.shape
+    flattened = normalized.reshape(B, S, NH * DH)
+    if weight is not None:
+        flattened = flattened * weight.astype(np.float32)
+    return flattened
+
+
 def canonical_mlstm_recurrent_sequence(
     q: np.ndarray,
     k: np.ndarray,

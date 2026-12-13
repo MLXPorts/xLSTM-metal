@@ -356,6 +356,256 @@ _MULTIHEAD_RMS_SCALAR_TEMPLATE = (
 """
 )
 
+# Fused per-head LayerNorm (mean-centered two-pass variance, matching upstream
+# xlstm-jax & HuggingFace xLSTMMultiHeadLayerNorm). When cols4 <= tg_size
+# (all head dims <= 1024 including xLSTM-7B's DH=512), each thread caches its
+# float4 in registers so mean, centered variance, and output write perform only
+# ONE DRAM read of inp.
+_MULTIHEAD_LN_VEC4_TEMPLATE = r"""
+    using scalar_t = @SCALAR@;
+    using vec4_t = @VEC4@;
+    using accum_t = @ACCUM@;
+
+    uint B = params[0];
+    uint S = params[1];
+    uint NH = params[2];
+    uint cols = params[3];
+    uint tg_size = params[4];
+
+    uint tg_idx = threadgroup_position_in_grid.x;
+    uint total_heads = B * S * NH;
+    if (tg_idx >= total_heads) {
+        return;
+    }
+
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint nh = tg_idx % NH;
+    uint bs = tg_idx / NH;
+    uint b = bs / S;
+    uint s = bs % S;
+
+    ulong in_base = (@HEAD_MAJOR@)
+        ? ((ulong(b) * ulong(NH) + ulong(nh)) * ulong(S) + ulong(s)) * ulong(cols)
+        : (ulong(bs) * ulong(NH) + ulong(nh)) * ulong(cols);
+    ulong out_base = (ulong(bs) * ulong(NH) + ulong(nh)) * ulong(cols);
+    uint w_base = nh * cols;
+
+    uint cols4 = cols >> 2;
+    device const vec4_t* inp4 = (device const vec4_t*)(inp + in_base);
+    device vec4_t* out4 = (device vec4_t*)(out + out_base);
+    @W_PTR@
+
+    threadgroup float sg_buf[8];
+    threadgroup float tg_mean;
+    threadgroup float tg_inv_std;
+    float inv_cols = 1.0f / float(cols);
+
+    if (cols4 <= tg_size) {
+        float4 reg_v = (tid < cols4) ? float4(inp4[tid]) : float4(0.0f);
+        float lsum = (tid < cols4) ? ((reg_v.x + reg_v.y) + (reg_v.z + reg_v.w)) : 0.0f;
+        float sg_s = simd_sum(lsum);
+        float mean_val;
+        if (num_sg > 1u) {
+            if (simd_lane == 0u) {
+                sg_buf[simd_id] = sg_s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                float v0 = (simd_lane < num_sg) ? sg_buf[simd_lane] : 0.0f;
+                float tot = simd_sum(v0);
+                if (simd_lane == 0u) {
+                    tg_mean = tot * inv_cols;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mean_val = tg_mean;
+        } else {
+            mean_val = sg_s * inv_cols;
+        }
+
+        float4 vc = (tid < cols4) ? (reg_v - mean_val) : float4(0.0f);
+        float lvar = (tid < cols4) ? dot(vc, vc) : 0.0f;
+        float sg_v = simd_sum(lvar);
+        float inv_std;
+        if (num_sg > 1u) {
+            if (simd_lane == 0u) {
+                sg_buf[simd_id] = sg_v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                float v0 = (simd_lane < num_sg) ? sg_buf[simd_lane] : 0.0f;
+                float tot = simd_sum(v0);
+                if (simd_lane == 0u) {
+                    tg_inv_std = rsqrt(tot * inv_cols + float(eps_param[0]));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            inv_std = tg_inv_std;
+        } else {
+            inv_std = rsqrt(sg_v * inv_cols + float(eps_param[0]));
+        }
+
+        if (tid < cols4) {
+            float4 v = vc * inv_std;
+            @W_MUL_SINGLE@
+            out4[tid] = vec4_t(v);
+        }
+    } else {
+        float lsum = 0.0f;
+        for (uint idx = tid; idx < cols4; idx += tg_size) {
+            float4 v = float4(inp4[idx]);
+            lsum += (v.x + v.y) + (v.z + v.w);
+        }
+        float sg_s = simd_sum(lsum);
+        float mean_val;
+        if (num_sg > 1u) {
+            if (simd_lane == 0u) {
+                sg_buf[simd_id] = sg_s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                float v0 = (simd_lane < num_sg) ? sg_buf[simd_lane] : 0.0f;
+                float tot = simd_sum(v0);
+                if (simd_lane == 0u) {
+                    tg_mean = tot * inv_cols;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mean_val = tg_mean;
+        } else {
+            mean_val = sg_s * inv_cols;
+        }
+
+        float lvar = 0.0f;
+        for (uint idx = tid; idx < cols4; idx += tg_size) {
+            float4 vc = float4(inp4[idx]) - mean_val;
+            lvar += dot(vc, vc);
+        }
+        float sg_v = simd_sum(lvar);
+        float inv_std;
+        if (num_sg > 1u) {
+            if (simd_lane == 0u) {
+                sg_buf[simd_id] = sg_v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                float v0 = (simd_lane < num_sg) ? sg_buf[simd_lane] : 0.0f;
+                float tot = simd_sum(v0);
+                if (simd_lane == 0u) {
+                    tg_inv_std = rsqrt(tot * inv_cols + float(eps_param[0]));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            inv_std = tg_inv_std;
+        } else {
+            inv_std = rsqrt(sg_v * inv_cols + float(eps_param[0]));
+        }
+
+        for (uint idx = tid; idx < cols4; idx += tg_size) {
+            float4 v = (float4(inp4[idx]) - mean_val) * inv_std;
+            @W_MUL@
+            out4[idx] = vec4_t(v);
+        }
+    }
+"""
+
+_MULTIHEAD_LN_SCALAR_TEMPLATE = r"""
+    using scalar_t = @SCALAR@;
+    using accum_t = @ACCUM@;
+
+    uint B = params[0];
+    uint S = params[1];
+    uint NH = params[2];
+    uint cols = params[3];
+    uint tg_size = params[4];
+
+    uint tg_idx = threadgroup_position_in_grid.x;
+    uint total_heads = B * S * NH;
+    if (tg_idx >= total_heads) {
+        return;
+    }
+
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint nh = tg_idx % NH;
+    uint bs = tg_idx / NH;
+    uint b = bs / S;
+    uint s = bs % S;
+
+    ulong in_base = (@HEAD_MAJOR@)
+        ? ((ulong(b) * ulong(NH) + ulong(nh)) * ulong(S) + ulong(s)) * ulong(cols)
+        : (ulong(bs) * ulong(NH) + ulong(nh)) * ulong(cols);
+    ulong out_base = (ulong(bs) * ulong(NH) + ulong(nh)) * ulong(cols);
+    uint w_base = nh * cols;
+
+    threadgroup float sg_buf[8];
+    threadgroup float tg_mean;
+    threadgroup float tg_inv_std;
+    float inv_cols = 1.0f / float(cols);
+
+    float lsum = 0.0f;
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        lsum += float(inp[in_base + idx]);
+    }
+    float sg_s = simd_sum(lsum);
+    float mean_val;
+    if (num_sg > 1u) {
+        if (simd_lane == 0u) {
+            sg_buf[simd_id] = sg_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            float v0 = (simd_lane < num_sg) ? sg_buf[simd_lane] : 0.0f;
+            float tot = simd_sum(v0);
+            if (simd_lane == 0u) {
+                tg_mean = tot * inv_cols;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mean_val = tg_mean;
+    } else {
+        mean_val = sg_s * inv_cols;
+    }
+
+    float lvar = 0.0f;
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        float xc = float(inp[in_base + idx]) - mean_val;
+        lvar += xc * xc;
+    }
+    float sg_v = simd_sum(lvar);
+    float inv_std;
+    if (num_sg > 1u) {
+        if (simd_lane == 0u) {
+            sg_buf[simd_id] = sg_v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            float v0 = (simd_lane < num_sg) ? sg_buf[simd_lane] : 0.0f;
+            float tot = simd_sum(v0);
+            if (simd_lane == 0u) {
+                tg_inv_std = rsqrt(tot * inv_cols + float(eps_param[0]));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_std = tg_inv_std;
+    } else {
+        inv_std = rsqrt(sg_v * inv_cols + float(eps_param[0]));
+    }
+
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        accum_t val = accum_t((float(inp[in_base + idx]) - mean_val) * inv_std);
+        @W_MUL_SCALAR@
+        out[out_base + idx] = scalar_t(val);
+    }
+"""
+
 
 class RMSNormMetalKernel(nn.Module):
     """Reusable Metal kernel for RMSNorm with dtype-specific compilation.
@@ -496,6 +746,51 @@ class RMSNormMetalKernel(nn.Module):
         self._kernels[key] = kernel
         return kernel
 
+    def build_multihead_layernorm(
+        self,
+        dtype: mx.Dtype,
+        force_float32: bool,
+        vec4: bool,
+        head_major: bool,
+        use_weight: bool,
+    ):
+        scalar, vec4_t, dtype_tag = self._dtype_meta(dtype)
+        use_vec4 = vec4 and (vec4_t is not None)
+        key = ("mh_ln", dtype, force_float32, use_vec4, head_major, use_weight)
+        if key in self._kernels and self._kernels[key] is not None:
+            return self._kernels[key]
+
+        accum = "float" if force_float32 else scalar
+        tmpl = _MULTIHEAD_LN_VEC4_TEMPLATE if use_vec4 else _MULTIHEAD_LN_SCALAR_TEMPLATE
+        source = (
+            tmpl.replace("@SCALAR@", scalar)
+            .replace("@ACCUM@", accum)
+            .replace("@HEAD_MAJOR@", "1" if head_major else "0")
+        )
+        if use_vec4:
+            source = (
+                source.replace("@VEC4@", vec4_t)
+                .replace("@W_PTR@", "device const vec4_t* w4 = (device const vec4_t*)(weight + w_base);" if use_weight else "")
+                .replace("@W_MUL_SINGLE@", "v *= float4(w4[tid]);" if use_weight else "")
+                .replace("@W_MUL@", "v *= float4(w4[idx]);" if use_weight else "")
+            )
+        else:
+            source = source.replace(
+                "@W_MUL_SCALAR@",
+                "val = val * accum_t(weight[w_base + idx]);" if use_weight else "",
+            )
+
+        input_names = ["inp", "weight", "eps_param", "params"] if use_weight else ["inp", "eps_param", "params"]
+        kernel = mx.fast.metal_kernel(
+            name=f"mh_ln_{dtype_tag}_{int(force_float32)}_v{int(use_vec4)}_hm{int(head_major)}_w{int(use_weight)}",
+            input_names=input_names,
+            output_names=["out"],
+            header=_HEADER,
+            source=source,
+        )
+        self._kernels[key] = kernel
+        return kernel
+
     def __call__(self, dtype: mx.Dtype, force_float32: bool):
         return self.build(dtype, force_float32, vec4=False)
 
@@ -563,6 +858,35 @@ class RMSNormMetalKernel(nn.Module):
         tg = self._select_tg(DH, use_vec4)
         params = mx.array([B, S, NH, DH, tg], dtype=mx.uint32)
         kernel = self.build_multihead(
+            x_4d.dtype, force_float32, vec4=use_vec4, head_major=head_major, use_weight=use_weight
+        )
+        inputs = [x_4d, weight, eps, params] if use_weight else [x_4d, eps, params]
+        (out,) = kernel(
+            inputs=inputs,
+            output_shapes=[(B, S, NH * DH)],
+            output_dtypes=[x_4d.dtype],
+            grid=(B * S * NH * tg, 1, 1),
+            threadgroup=(tg, 1, 1),
+        )
+        return out
+
+    def apply_multihead_layernorm(
+            self,
+            x_4d: mx.array,
+            weight: Optional[mx.array],
+            eps: mx.array,
+            force_float32: bool,
+            head_major: bool = False,
+    ) -> mx.array:
+        if head_major:
+            B, NH, S, DH = x_4d.shape
+        else:
+            B, S, NH, DH = x_4d.shape
+        use_vec4 = (DH % 4 == 0) and (x_4d.dtype in (mx.float32, mx.float16))
+        use_weight = weight is not None
+        tg = self._select_tg(DH, use_vec4)
+        params = mx.array([B, S, NH, DH, tg], dtype=mx.uint32)
+        kernel = self.build_multihead_layernorm(
             x_4d.dtype, force_float32, vec4=use_vec4, head_major=head_major, use_weight=use_weight
         )
         inputs = [x_4d, weight, eps, params] if use_weight else [x_4d, eps, params]
@@ -799,8 +1123,70 @@ class MultiHeadRMSNormCell(nn.Module):
         )
 
 
+class MultiHeadLayerNormCell(nn.Module):
+    """Metal-accelerated multi-head LayerNorm matching upstream xlstm-jax and HF xLSTMMultiHeadLayerNorm.
+
+    Computes exact two-pass mean-centered variance per head in FP32:
+      ``y_h = (x_h - mean(x_h)) * rsqrt(var(x_h) + eps) * weight_h``
+    and flattens ``[B, NH, S, DH]`` (when ``head_major=True``) or ``[B, S, NH, DH]``
+    directly into ``[B, S, NH * DH]`` in a single fused Metal kernel.
+    """
+
+    def __init__(
+            self,
+            num_heads: int,
+            head_dim: int,
+            eps: float = 1e-6,
+            force_float32_reductions: bool = True,
+            use_weight: bool = True,
+            debug_compare: Optional[bool] = None,
+            param_dtype: mx.Dtype = mx.float32,
+    ) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.use_weight = use_weight
+        self.inner = RMSNormCell(
+            dims=head_dim,
+            eps=eps,
+            use_weight=False,
+            force_float32_reductions=force_float32_reductions,
+            debug_compare=debug_compare,
+            param_dtype=param_dtype,
+        )
+        if use_weight:
+            dtype = mx.float32 if force_float32_reductions else param_dtype
+            self.weight = mx.ones((num_heads * head_dim,), dtype=dtype)
+
+    def build(self, dtype: mx.Dtype) -> None:
+        self.inner.build(dtype)
+
+    def precompile(self, dtypes: tuple[mx.Dtype, ...]) -> None:
+        for dtype in dtypes:
+            self.build(dtype)
+
+    def __call__(self, x: mx.array, head_major: bool = False) -> mx.array:
+        if head_major:
+            B, NH, S, DH = x.shape
+        else:
+            B, S, NH, DH = x.shape
+        if NH != self.num_heads or DH != self.head_dim:
+            raise ValueError("MultiHeadLayerNormCell received mismatched dimensions")
+        x_arr = mx.contiguous(x)
+        w = as_dtype(self.weight, x_arr.dtype) if self.use_weight else None
+        eps = as_dtype(self.inner._eps, mx.float32)
+        return self.inner.kernel.apply_multihead_layernorm(
+            x_arr,
+            w,
+            eps,
+            force_float32=self.inner.force_float32,
+            head_major=head_major,
+        )
+
+
 __all__ = [
     'RMSNormMetalKernel',
     'RMSNormCell',
     'MultiHeadRMSNormCell',
+    'MultiHeadLayerNormCell',
 ]

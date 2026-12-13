@@ -1,3 +1,3 @@
-from .rmsnorm import RMSNormCell, MultiHeadRMSNormCell
+from .rmsnorm import RMSNormCell, MultiHeadRMSNormCell, MultiHeadLayerNormCell
 
-__all__ = ['RMSNormCell', 'MultiHeadRMSNormCell']
+__all__ = ['RMSNormCell', 'MultiHeadRMSNormCell', 'MultiHeadLayerNormCell']

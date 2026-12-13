@@ -57,11 +57,11 @@ stable mixed-precision training.
 
 Usage in mLSTM
 --------------
-The mLSTM output cell uses MultiHeadRMSNorm to normalize hidden states h
+The mLSTM output cell uses MultiHeadLayerNorm to normalize hidden states h
 before applying the output gate and projection:
 
   h: [B, NH, S, DH_v] → transpose → [B, S, NH, DH_v]
-  h_norm = MultiHeadRMSNorm(h)  → [B, S, NH * DH_v]
+  h_norm = MultiHeadLayerNorm(h)  → [B, S, NH * DH_v]
   output = LinearProjection(h_norm * output_gate)
 
 This ensures each head's contribution is properly scaled before the final
@@ -114,6 +114,7 @@ class MultiHeadLayerNorm(nn.Module):
             eps: float = 1e-6,
             use_weight: bool = True,
             use_bias: bool = False,
+            force_float32_reductions: bool = True,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -121,6 +122,7 @@ class MultiHeadLayerNorm(nn.Module):
         self._eps = mx.array(eps, dtype=mx.float32)
         self.use_weight = use_weight
         self.use_bias = use_bias
+        self.force_float32_reductions = force_float32_reductions
 
         # CRITICAL: Weight and bias are FLAT [num_heads * head_dim], not [num_heads, head_dim]!
         # This matches PyTorch transformers xLSTMMultiHeadLayerNorm

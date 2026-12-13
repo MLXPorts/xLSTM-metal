@@ -16,7 +16,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from xlstm_metal.torch_native.blocks.rms_norm import MultiHeadRMSNorm
+from xlstm_metal.torch_native.blocks.mlstm.multihead_norm import MultiHeadLayerNorm
 
 
 class mLSTMOutputCell(nn.Module):
@@ -53,8 +53,8 @@ class mLSTMOutputCell(nn.Module):
         self.v_dim_per_head = v_dim_per_head
         v_dim = num_heads * v_dim_per_head
 
-        # Multi-head RMS normalization (per-head)
-        self.norm = MultiHeadRMSNorm(
+        # Multi-head LayerNorm (per-head mean-centered, matching xlstm-jax & HF xLSTMMultiHeadLayerNorm)
+        self.norm = MultiHeadLayerNorm(
             num_heads=num_heads,
             head_dim=v_dim_per_head,
             eps=eps,

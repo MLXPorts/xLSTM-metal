@@ -401,15 +401,37 @@ class WiredxLSTM(nn.Module):
         if state is None:
             state = [None] * len(self.blocks)
 
-        # Process through blocks
-        new_states = []
-        for block_idx, block in enumerate(self.blocks):
-            # print(f"Processing block {block_idx}...")
-            # print(f"x shape: {x.shape}")
-            # print(f"state shape: {state[block_idx]}")
-            # print(f"block: {block}")
-            x, block_state = block(x, state[block_idx])
-            new_states.append(block_state)
+        # Process through blocks, chunking very long sequences by max_inference_chunksize
+        # (matching HF xLSTMModel.forward) to bound peak activation memory without capping length.
+        max_chunk = int(self.config.get("max_inference_chunksize") or 0)
+        seq_len = x.shape[1] if x.ndim == 3 else 0
+        if max_chunk > 0 and seq_len > max_chunk:
+            cur_states = list(state)
+            out_chunks: List[mx.array] = []
+            for offset in range(0, seq_len, max_chunk):
+                end = min(offset + max_chunk, seq_len)
+                x_chunk = x[:, offset:end, :]
+                next_states = []
+                for block_idx, block in enumerate(self.blocks):
+                    x_chunk, block_state = block(x_chunk, cur_states[block_idx])
+                    next_states.append(block_state)
+                cur_states = next_states
+                if last_only:
+                    if end >= seq_len:
+                        out_chunks = [x_chunk[:, -1:, :]]
+                    else:
+                        # Realize intermediate chunk states so MLX releases discarded
+                        # chunk activations before launching the next chunk.
+                        mx.eval(*[t for st in cur_states if st is not None for t in st])
+                else:
+                    out_chunks.append(x_chunk)
+            x = out_chunks[0] if len(out_chunks) == 1 else mx.concatenate(out_chunks, axis=1)
+            new_states = cur_states
+        else:
+            new_states = []
+            for block_idx, block in enumerate(self.blocks):
+                x, block_state = block(x, state[block_idx])
+                new_states.append(block_state)
 
         # When only next-token logits are needed (prefill/decode), slice before
         # out_norm and lm_head so we don't project S-1 discarded rows.

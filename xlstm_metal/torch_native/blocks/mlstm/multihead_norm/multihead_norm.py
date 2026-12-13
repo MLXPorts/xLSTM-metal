@@ -8,13 +8,22 @@ class MultiHeadLayerNorm(nn.Module):
     Input: [B, S, NH, DH] -> Normalize over DH per head -> flatten to [B, S, NH*DH].
     Weight/bias are flat of length NH*DH (matches HF xLSTM style).
     """
-    def __init__(self, num_heads: int, head_dim: int, eps: float = 1e-6, use_weight: bool = True, use_bias: bool = False):
+    def __init__(
+            self,
+            num_heads: int,
+            head_dim: int,
+            eps: float = 1e-6,
+            use_weight: bool = True,
+            use_bias: bool = False,
+            force_float32_reductions: bool = True,
+    ):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.eps = eps
         self.use_weight = use_weight
         self.use_bias = use_bias
+        self.force_float32_reductions = force_float32_reductions
         if use_weight:
             self.weight = nn.Parameter(torch.ones(num_heads * head_dim))
         else:
@@ -28,11 +37,12 @@ class MultiHeadLayerNorm(nn.Module):
         B, S, NH, DH = x.shape
         if NH != self.num_heads or DH != self.head_dim:
             raise ValueError(f"Expected shape [B,S,{self.num_heads},{self.head_dim}], got {x.shape}")
-        # Compute mean/var per head
-        mean = x.mean(dim=-1, keepdim=True)
-        var = x.var(dim=-1, keepdim=True, unbiased=False)
-        x_norm = (x - mean) / torch.sqrt(var + self.eps)
-        x_flat = x_norm.view(B, S, -1)
+        in_dtype = x.dtype
+        x_red = x.float() if self.force_float32_reductions else x
+        mean = x_red.mean(dim=-1, keepdim=True)
+        var = x_red.var(dim=-1, keepdim=True, unbiased=False)
+        x_norm = ((x_red - mean) * torch.rsqrt(var + self.eps)).to(in_dtype)
+        x_flat = x_norm.reshape(B, S, -1)
         if self.weight is not None:
             x_flat = x_flat * self.weight
         if self.bias is not None:

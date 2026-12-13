@@ -51,6 +51,7 @@ class mLSTMNeuron(nn.Module):
             kernel_mode: str = "parallel",
             use_bias: bool = False,
             eps: float = 1e-6,
+            norm_eps: Optional[float] = None,
             gate_soft_cap: Optional[float] = None,
             compute_dtype: torch.dtype = torch.float32,
             state_dtype: torch.dtype = torch.float32,
@@ -64,6 +65,7 @@ class mLSTMNeuron(nn.Module):
         self.chunk_size = chunk_size
         self.kernel_mode = kernel_mode
         self.eps = eps
+        self.norm_eps = eps if norm_eps is None else norm_eps
         self.compute_dtype = compute_dtype
         self.state_dtype = state_dtype
 
@@ -105,7 +107,7 @@ class mLSTMNeuron(nn.Module):
             num_heads=num_heads,
             v_dim_per_head=v_dim_per_head,
             use_bias=use_bias,
-            eps=eps,
+            eps=self.norm_eps,
         )
 
     @property
