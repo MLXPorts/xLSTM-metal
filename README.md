@@ -1,6 +1,6 @@
 # xLSTM-Metal: High-Performance xLSTM for Apple Silicon
 
-Production-ready xLSTM (Extended LSTM) implementation optimized for Apple Silicon using MLX and Metal acceleration. Features automatic model loading, config-driven architecture with NCPS wiring patterns, and a simple generation API.
+Production-ready xLSTM (Extended LSTM) implementation optimized for Apple Silicon using MLX, Metal 4 (`mpp::tensor_ops`) & `simdgroup_matrix` kernels, zero-copy `mmap` safetensors loading, and an OpenAI-compatible HTTP/SSE server.
 
 **Author**: Sydney Renee (The Solace Project)  
 **Email**: sydney@solace.ofharmony.ai  
@@ -9,107 +9,151 @@ Production-ready xLSTM (Extended LSTM) implementation optimized for Apple Silico
 ## Quick Start
 
 ```bash
-# Install dependencies
-pip install mlx transformers tokenizers
+# Core runtime dependencies (Apple Silicon)
+pip install mlx numpy tokenizers jinja2
 
-# Run inference with local model
-python generate.py --model xlstm_7b_model --prompt "The capital of France is" --max-tokens 50
+# Generate text (streaming via checkpoint detokenizer)
+python generate.py --model xlstm_7b_model --prompt "The capital of France is" --max-tokens 50 --stream
 
-# Interactive mode
+# Interactive CLI mode
 python generate.py --model xlstm_7b_model --interactive
+
+# Inspect checkpoint architecture & EOG stop tokens (header-only, no weights loaded)
+python generate.py --model xlstm_7b_model --info
+
+# Start the OpenAI-compatible HTTP/SSE server
+python serve.py --model xlstm_7b_model --port 8080 --max-tokens-cap 512 --repetition-penalty 1.15
 ```
 
-## Simple API
+## Simple Python API
 
-xLSTM-Metal uses MLX for native Apple Silicon acceleration with automatic configuration loading:
+xLSTM-Metal loads safetensors checkpoints via zero-copy `mmap` + `mx.from_dlpack` with automatic configuration and NCPS structure discovery:
 
 ```python
-import mlx.core as mx
 from xlstm_metal.mlx_jit.generate import xLSTMRunner
 from xlstm_metal.mlx_jit.tokenizer import TokenizerBlock, TokenizerConfig
 
-# Load a compatible mLSTM checkpoint (dimensions come from its configuration)
-runner = xLSTMRunner("xlstm_7b_model")
+# Load a compatible mLSTM checkpoint (zero-copy mmap + background disk prefetch)
+runner = xLSTMRunner("xlstm_7b_model", prefetch="background")
+tokenizer = TokenizerBlock(TokenizerConfig(model_path="xlstm_7b_model"))
 
-# Initialize tokenizer
-tokenizer_config = TokenizerConfig(model_path="xlstm_7b_model")
-tokenizer = TokenizerBlock(tokenizer_config)
+try:
+    prompt_ids = tokenizer.encode("The capital of France is").tolist()
 
-# Generate text
-prompt_ids = tokenizer.encode("Hello world").tolist()
-generated_ids = runner.generate(
-    prompt_ids, 
-    max_tokens=50,
-    temperature=0.8,
-    top_p=0.9
-)
-output = tokenizer.decode(generated_ids)
-print(output)
+    # Streaming generation with UTF-8-safe incremental detokenization
+    detok = tokenizer.make_detokenizer(skip_special_tokens=True)
+    for token_id in runner.stream_generate(
+        prompt_ids,
+        max_tokens=64,
+        temperature=0.7,
+        top_k=40,
+        repetition_penalty=1.1,
+    ):
+        detok.add_token(token_id)
+        print(detok.last_segment, end="", flush=True)
+    detok.finalize()
+    print(detok.last_segment)
+finally:
+    runner.close()
 ```
 
-**Key Design Principles:**
+Non-blocking `asyncio` loading is also supported via `await xLSTMRunner.create_async("xlstm_7b_model")`.
 
-- **Config-Driven**: Loads dimensions from `config.json` for compatible mLSTM checkpoints
-- **MLX-Native**: Full Apple Silicon optimization with Metal acceleration
-- **NCPS Wiring**: Declarative block composition with automatic structure discovery
-- **Simple & Direct**: No heavy abstractions, clear data flow
-- **Production-Ready**: Stable numerical handling, proper dtype management
+## What's New
 
-## Features
+See [CHANGELOG.md](CHANGELOG.md) for the complete release history and commit digest. Recent milestones include:
 
-- **Apple Silicon Native**: Optimized for M1/M2/M3/M4 with Metal acceleration via MLX
-- **Config-Driven Architecture**: Loads compatible mLSTM checkpoints from configuration and safetensors
-- **NCPS Wiring System**: Neural Circuit Policy-inspired wiring for declarative block composition
-- **Simple API**: Clean generation interface without heavy abstractions
-- **Numerical Stability**: Proper dtype handling (float32/bfloat16) for stable inference
-- **Smart Weight Loading**: Supports safetensors with automatic sharding and structure discovery
-- **Production-Ready**: Resolved NaN issues, validated on xLSTM-7B model
+- **Metal 4 & `simdgroup_matrix` chunkwise kernels (`mlx_jit`):** Competing Metal 4 `mpp::tensor_ops` cooperative-tensor and register-resident `simdgroup_matrix<T, 8, 8>` mLSTM prefill kernels behind an occupancy-aware `auto` selector (`simdgroup` Phase 1 + `mpp` Phase 2 on xLSTM-7B shapes), plus a fused register-resident single-kernel Metal loop for decode (`S = 1`) and short tails (`S < 64`).
+- **Upstream `xlstm-jax` / HuggingFace parity:** Replaced uncentered `MultiHeadRMSNormCell` in `mLSTMOutputCell` with fused register-resident Metal `MultiHeadLayerNormCell` (exact two-pass mean-centered variance, zero WAR races, zero decode latency penalty), separated `norm_eps` from recurrent `eps`, aligned total `qk_dim`/`v_dim` rounding, and added `max_inference_chunksize` streaming for long sequences (`5.445e-7` relative L2 vs HuggingFace `xLSTMBlock` on real `xlstm_7b_model` Block 0 weights).
+- **Zero-copy `mmap` safetensors arena:** Parallel `ThreadPoolExecutor` and non-blocking `asyncio` divide-and-conquer UBC prefetch (`mincore` + `F_RDADVISE` + `pread`), supporting both sharded and single-file `model.safetensors` checkpoints with ~0.15 GiB private RSS on xLSTM-7B.
+- **OpenAI-compatible HTTP/SSE API server (`serve.py`):** Stdlib `ThreadingHTTPServer` serving `/v1/models`, `/v1/completions`, and `/v1/chat/completions` with SSE streaming, disconnect cancellation, a dedicated `xlstm-gpu` MLX worker thread, and constant-memory `RecurrentPrefixCache` (`C, n, m`).
+- **Checkpoint-driven tokenizer & sampling controls:** Removed hardcoded vocabulary/token defaults; added `TokenizerSettings` (supporting `config.json`, `generation_config.json`, `tokenizer_config.json`, `special_tokens_map.json`, `tokenizer.json`, and `chat_template.jinja`), sparse-vocab-safe streaming BPE/SPM detokenizers, direct-logit no-softmax sampling, and `repetition_penalty` / `presence_penalty` / `frequency_penalty`.
+- **PyTorch MPS (`torch_native`) fixes:** Fixed `SoftCapCell` import, MPS Metal stream synchronization and `storage_offset` handling in `.mm` extensions, 3D `RMSNormCell` reshape, and `F.logsigmoid` stability (`9.537e-7` max abs diff vs HuggingFace `xLSTMBlock` on MPS).
 
-## What's New (v0.3.0)
+## OpenAI-Compatible API Server (`serve.py`)
 
-**November 2024 - Stable Release**
+`serve.py` exposes an OpenAI-compatible HTTP/SSE server using Python's stdlib `ThreadingHTTPServer` (no FastAPI/Uvicorn required), routing MLX work onto a dedicated `xlstm-gpu` worker thread and caching recurrent `(C, n, m)` prefix states across multi-turn conversations:
 
-- ✅ **Fixed dtype handling**: Resolved torch_dtype vs autocast_kernel_dtype confusion
-- ✅ **NaN elimination**: Resolved numerical instability in mLSTM blocks
-- ✅ **NCPS wiring patterns**: Automatic model structure discovery from safetensors
-- ✅ **Comprehensive documentation**: Added detailed docstrings throughout codebase
-- ✅ **Validated inference**: Tested and working on xLSTM-7B (32 blocks, 4096d)
-- ✅ **Parameter propagation**: Fixed dtype flow through block hierarchy
-- ✅ **Better error messages**: Actionable guidance for common issues
+```bash
+# Start server on 127.0.0.1:8080
+python serve.py \
+  --model xlstm_7b_model \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --max-tokens-cap 512 \
+  --repetition-penalty 1.15 \
+  --stop-token-ids 0 \
+  --cache-sessions 2
+```
 
-See [COMPLETE_FIX_SUMMARY.md](docs_archive/debugging/COMPLETE_FIX_SUMMARY.md) and [DOCSTRING_ENRICHMENT_SUMMARY.md](docs_archive/project_management/DOCSTRING_ENRICHMENT_SUMMARY.md) for full details.
+**Endpoints:**
+- `GET /v1/models` — advertises the loaded model ID
+- `POST /v1/completions` — text completions (blocking JSON or SSE `stream: true`)
+- `POST /v1/chat/completions` — chat completions (uses checkpoint `chat_template.jinja` / `tokenizer_config.json` when present, `--chat-template <path>` if provided, or clean multi-turn plain-transcript formatting with automatic `\nUser:` / `\nAssistant:` stop strings and leading-space normalization for base checkpoints)
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "xlstm_7b_model",
+    "messages": [{"role": "user", "content": "What is the capital of France?"}],
+    "max_tokens": 64,
+    "temperature": 0.0
+  }'
+```
+
+**Notes for base checkpoints (`NX-AI/xLSTM-7b`):**
+- `xLSTM-7b` is a predominantly pretrained base model with no `chat_template` and an exported `eos_token_id: 2` (`!`) alongside `<|endoftext|>` (`0`). By default, `xLSTM-Metal` honors the checkpoint's declared EOG stop set `[0, 2]`; pass `--stop-token-ids 0` when you want generation to stop only on `<|endoftext|>` (and your stop strings).
+- Use `--max-tokens-cap` and mild `--repetition-penalty` (e.g. `1.1–1.15`) when connecting coding/chat clients (such as OpenCode) that send very large `max_completion_tokens` limits.
+
+## CLI Usage (`generate.py`)
+
+```bash
+# Basic generation
+python generate.py --model xlstm_7b_model --prompt "Once upon a time"
+
+# Streaming generation with sampling & repetition penalty
+python generate.py --model xlstm_7b_model \
+  --prompt "The future of AI" \
+  --max-tokens 200 \
+  --temperature 0.7 \
+  --top-k 40 \
+  --repetition-penalty 1.1 \
+  --stream
+
+# Override checkpoint stop tokens (stop only on <|endoftext|> ID 0)
+python generate.py --model xlstm_7b_model \
+  --prompt "Congratulations on your graduation" \
+  --stop-token-ids 0 \
+  --max-tokens 64
+
+# Interactive mode
+python generate.py --model xlstm_7b_model --interactive
+
+# Header-only model & EOG info (skips loading weight tensors)
+python generate.py --model xlstm_7b_model --info
+
+# Control cold-start disk prefetching (background | blocking | none)
+python generate.py --model xlstm_7b_model --prompt "Hello" --prefetch blocking --load-workers 16
+
+# Print NCPS wiring structure
+python generate.py --model xlstm_7b_model --prompt "Test" --show-wiring
+```
 
 ## Architecture
 
-The port uses sLSTM for training work and mLSTM for inference. The current MLX inference constructor builds mLSTM blocks; detecting sLSTM or attention keys does not enable those blocks in `WiredxLSTM`. This describes this port, not every xLSTM-derived model. See [Inference and Memory Status](docs/INFERENCE_STATUS.md) for state handling and planned extensions.
-
-xLSTM-Metal uses a modular, auto-discovery architecture inspired by Neural Circuit Policies (NCPS):
+The port uses sLSTM modules for training work and mLSTM for inference. The current MLX inference constructor builds mLSTM blocks; detecting sLSTM or attention keys does not enable those blocks in `WiredxLSTM`. See [Inference and Memory Status](docs/INFERENCE_STATUS.md) for state handling and planned extensions.
 
 ### Core Components
 
-**1. WiredxLSTM Model** (`xlstm_metal/mlx_jit/models/wired_xlstm.py`)
-- Top-level model class that assembles complete xLSTM language models
-- Automatic structure discovery from safetensors checkpoints
-- Builds the mLSTM inference stack from checkpoint inspection; sLSTM and attention constructors are not enabled in `WiredxLSTM`
-
-**2. NCPS Auto-Wiring** (`xlstm_metal/mlx_jit/wiring/auto_wiring.py`)
-- Inspired by Neural Circuit Policy wiring patterns for declarative composition
-- Introspects `model.safetensors.index.json` to discover architecture
-- Detects block types (mLSTM, sLSTM, attention) from weight key patterns
-- Creates sequential connectivity automatically (block_0 → block_1 → ... → block_N)
-- Provides factory methods for block cell creation
-
-**3. mLSTM/sLSTM Blocks** (`xlstm_metal/mlx_jit/blocks/`)
-- **mLSTM (Matrix LSTM)**: Matrix-valued hidden states with covariance update rules
-- **sLSTM (Scalar LSTM)**: Traditional scalar memory with exponential gating
-- Modular projection, recurrent-kernel, and output cells; recurrent cells return explicit state
-- Optimized Metal kernels for core operations (matmul, elementwise)
-
-**4. Generation Engine** (`xlstm_metal/mlx_jit/generate.py`)
-- xLSTMRunner: High-level inference interface
-- Stateful generation for efficient autoregressive decoding
-- Temperature, top-k, top-p (nucleus) sampling support
-- Stop token handling and BOS token insertion
+1. **`WiredxLSTM`** ([wired_xlstm.py](xlstm_metal/mlx_jit/models/wired_xlstm.py)) — Top-level model assembling blocks from NCPS `AutoWiring`, supporting `last_only=True` next-token readout and `max_inference_chunksize` streaming across blocks so very long prompts stay bounded in activation memory without any hard context-length cap.
+2. **NCPS Auto-Wiring** ([auto_wiring.py](xlstm_metal/mlx_jit/wiring/auto_wiring.py)) — Introspects `model.safetensors.index.json` or single-file `model.safetensors` headers to discover block count, types, and connectivity without hardcoded dimensions.
+3. **mLSTM Metal Kernels** ([mlstm_chunkwise/](xlstm_metal/mlx_jit/blocks/mlstm/mlstm_chunkwise/)) —
+   - **Prefill (`S >= 64`):** Two-phase chunkwise kernels competing Metal 4 `mpp::tensor_ops` ([mlstm_chunkwise_mpp.py](xlstm_metal/mlx_jit/blocks/mlstm/mlstm_chunkwise/forward/mlstm_chunkwise_mpp.py)) and register-resident `simdgroup_matrix<T, 8, 8>` ([mlstm_chunkwise_simdgroup.py](xlstm_metal/mlx_jit/blocks/mlstm/mlstm_chunkwise/forward/mlstm_chunkwise_simdgroup.py)), with automatic fallback when Metal 4 is unavailable.
+   - **Decode & Short Tails (`S < 64`):** Single-kernel register-resident `simdgroup` recurrent loop ([mlstm_recurrent_kernel_cell.py](xlstm_metal/mlx_jit/blocks/mlstm/mlstm_chunkwise/mlstm_recurrent_kernel_cell.py)).
+   - **Norms & Gating:** Vectorized `float4` / `simd_sum` `RMSNormCell` (with fused residual add) and register-resident `MultiHeadLayerNormCell` ([rmsnorm.py](xlstm_metal/mlx_jit/blocks/rms_norm/rmsnorm.py)), plus zero-sync `SoftCapCell` ([softcap.py](xlstm_metal/mlx_jit/blocks/soft_cap/softcap.py)) and `@mx.compile` SwiGLU/OGate fusion.
+4. **Zero-Copy Safetensors Arena** ([safetensors_mmap.py](xlstm_metal/mlx_jit/utils/safetensors_mmap.py)) — Maps original checkpoint bytes via `mmap` + `mx.from_dlpack` with multi-threaded and `asyncio` UBC prefetching.
+5. **Generation Engine & OpenAI Server** ([generate.py](xlstm_metal/mlx_jit/generate.py), [server.py](xlstm_metal/mlx_jit/server.py)) — Stateful generation, direct-logit sampling (`temperature`, `top_k`, opt-in `top_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`), checkpoint-driven `TokenizerSettings`, streaming UTF-8 detokenizers, and `RecurrentPrefixCache`.
 
 ### Model Architecture Flow
 
@@ -117,294 +161,136 @@ xLSTM-Metal uses a modular, auto-discovery architecture inspired by Neural Circu
 Input Token IDs [B, S]
   ↓ embedding (token → vector)
 Embeddings [B, S, D]
-  ↓ blocks[0..N-1]  (mLSTM with residuals + FFN)
-Hidden States [B, S, D]
-  ↓ out_norm (RMSNorm)
-Normalized [B, S, D]
+  ↓ blocks[0..N-1]  (chunked by max_inference_chunksize when S is large)
+      residual = x
+      x = norm_mlstm(x)                  # RMSNormCell (float4 + simd_sum)
+      x, state = mlstm_cell(x, state)    # chunkwise MPP/simdgroup + MultiHeadLayerNormCell + ogate
+      x = x + residual
+
+      residual = x
+      x = norm_ffn(x)                    # RMSNormCell (fused with residual add)
+      x = ffn(x)                         # @mx.compile SwiGLU (silu(proj_up_gate) * proj_up → proj_down)
+      x = x + residual
+  ↓ (slice last row when last_only=True)
+  ↓ out_norm (RMSNormCell)
   ↓ lm_head (Linear projection)
-Logits [B, S, vocab_size]
-  ↓ soft_cap (tanh-based capping for stability)
-  ↓ sampling (temperature/top-k/top-p)
+  ↓ soft_cap (output_logit_soft_cap * tanh(x / cap))
+  ↓ direct-logit sampling (penalties → temperature → top-k / opt-in top-p)
 Generated Tokens
 ```
 
-Each block typically follows this pattern:
-```
-residual = x
-x = norm_mlstm(x)
-x, state = mlstm_cell(x, state)  # Stateful recurrence
-x = x + residual
+## Model Support & Context Length
 
-residual = x
-x = norm_ffn(x)
-x = ffn(x)  # Feed-forward network
-x = x + residual
-```
-
-### NCPS Wiring Benefits
-
-The NCPS-inspired wiring system provides:
-
-1. **Zero-config loading**: Loads compatible mLSTM checkpoints without hardcoding their dimensions
-2. **Model-agnostic**: Single model class assembles supported block types from checkpoint metadata
-3. **Introspectable**: Query block types and structure before instantiation
-4. **Version agnostic**: Discovers checkpoint structure; unsupported block types require implementation
-5. **Modular**: Easy to add new block types (attention, sparse MoE, etc.)
-
-### MLX Backend
-
-MLX provides native Apple Silicon optimization:
-- **Unified Memory**: Direct GPU access without CPU-GPU data transfers
-- **Lazy Evaluation**: Computation graphs evaluated on-demand for efficiency
-- **Metal Kernels**: Hardware-accelerated operations on GPU
-- **NumPy-like API**: Familiar array programming interface
-
-## Model Support
-
-### Official Models
-
-- **xLSTM-7B** (`NX-AI/xLSTM-7b`): 7 billion parameter model
-    - 32 mLSTM blocks in the inference stack
-    - 4096 embedding dimensions, 8 mLSTM heads
-    - Trained on diverse text corpus
-
-### Custom Models
-
-Custom inference checkpoints need compatible mLSTM blocks, configuration fields, and safetensors weight names. A `config.json` file alone does not establish compatibility. The implementation:
-
-- Detects model architecture from configuration
-- Creates appropriate NCPS wiring for block execution
-- Loads safetensors weights through the inference model loader
+- **Official Checkpoint:** `NX-AI/xLSTM-7b` — 32 mLSTM blocks, `embedding_dim=4096`, `num_heads=8`, `qk_head_dim=256`, `v_head_dim=512`, `vocab_size=50304`, FP32 safetensors (~27.5 GB across 6 shards).
+- **Context Length:** xLSTM has no positional embeddings or growing KV cache, so inference has **no hard context-length ceiling** (constant ~128 MiB float32 `C` state per batch item across all 32 blocks, plus `n`/`m` normalizers). The released `NX-AI/xLSTM-7b` checkpoint was pretrained with `context_length = 8192` tokens (per `arXiv:2503.13427`); longer sequences run smoothly via `max_inference_chunksize` streaming with gradual memory decay rather than positional collapse.
+- **Custom Checkpoints:** Compatible mLSTM checkpoints with standard HuggingFace `config.json` architectural keys and single-file or sharded safetensors weights load without hardcoded geometry.
 
 ## Installation
 
 ```bash
-# Install MLX (Apple Silicon only)
-pip install mlx
-
-# Install tokenizer support
-pip install transformers tokenizers
-
 # Clone repository
 git clone https://github.com/MLXPorts/xLSTM-metal.git
 cd xLSTM-metal
 
-# Download xLSTM-7B model from HuggingFace (~14GB)
-# You can use the provided download script or download manually:
+# Install core MLX runtime dependencies
+pip install mlx numpy tokenizers jinja2
+
+# Optional: HuggingFace Hub downloads, PyTorch/HF parity tests, and server test client
+pip install huggingface_hub torch transformers pytest httpx
+
+# Download xLSTM-7B from HuggingFace (~27.5 GB FP32 across 6 shards)
 python scripts/downloads/download_model.py
-
-# Or download manually from HuggingFace:
-# https://huggingface.co/NX-AI/xLSTM-7b
-
-# Run inference
-python generate.py --model ./xlstm_7b_model --prompt "Hello world"
+# Or download manually from https://huggingface.co/NX-AI/xLSTM-7b into ./xlstm_7b_model
 ```
 
-### Quick Install
+## Performance & Verification
+
+Measured on **Apple M3 Ultra** with `xlstm_7b_model` (FP32, 32 blocks, 6.87B params):
+
+- **Kernel parity vs HuggingFace `xLSTMBlock`:** `5.445e-7` relative L2 (`dY = 6.676e-6`) on real xLSTM-7B Block 0 (`S=72, L=64`); `9.537e-7` max abs diff on `torch_native` MPS `mLSTMBlock`.
+- **Safetensors `mmap` loading:** Cold load `28.54 s` (~963 MB/s, ~96% of 10 Gbps USB SSD wire speed); warm return `19.4 ms`; private RSS `0.146 GiB` (down from `25.6 GiB`).
+- **Prefill & decode throughput:** ~`1,375–1,405 tok/s` chunkwise prefill at 6.5K–24K context; ~`24–37 tok/s` autoregressive decode; `~430–515 ms` multi-turn TTFT with `RecurrentPrefixCache` at 24K+ cached tokens.
+
+Run the kernel competition benchmark locally:
 
 ```bash
-pip install mlx transformers tokenizers
+# Quick comparison: Metal 4 MPP vs simdgroup_matrix vs MLX vs fused decode loop
+PYTHONPATH=. python bench/bench_mlstm_kernels.py --quick
+
+# Full tile/simdgroup tuning sweep
+PYTHONPATH=. python bench/bench_mlstm_kernels.py --sweep
 ```
 
-**Note**: This implementation requires Apple Silicon (M1/M2/M3/M4) and macOS 13.0+.
-
-## Usage Examples
-
-### Command Line
-
-```bash
-# Basic generation
-python generate.py --model xlstm_7b_model --prompt "Once upon a time"
-
-# Advanced sampling
-python generate.py --model xlstm_7b_model \
-  --prompt "The future of AI" \
-  --max-tokens 200 \
-  --temperature 0.8 \
-  --top-p 0.9
-
-# Interactive mode
-python generate.py --model xlstm_7b_model --interactive
-
-# Model information
-python generate.py --model xlstm_7b_model --info
-
-# Debug wiring structure
-python generate.py --model xlstm_7b_model --prompt "Test" --show-wiring
-```
-
-### Python API
-
-```python
-import mlx.core as mx
-from xlstm_metal.mlx_jit.generate import xLSTMRunner
-from xlstm_metal.mlx_jit.tokenizer import TokenizerBlock, TokenizerConfig
-
-# Initialize runner
-runner = xLSTMRunner("xlstm_7b_model")
-
-# Initialize tokenizer
-tokenizer_config = TokenizerConfig(model_path="xlstm_7b_model")
-tokenizer = TokenizerBlock(tokenizer_config)
-
-# Get model information
-info = runner.get_model_info()
-print(f"Model: {info['num_blocks']} blocks, {info['embedding_dim']}d")
-
-# Generate with custom parameters
-prompt_ids = tokenizer.encode("Hello world").tolist()
-generated_ids = runner.generate(
-    prompt_ids,
-    max_tokens=100,
-    temperature=0.7,
-    top_k=50
-)
-output = tokenizer.decode(generated_ids)
-print(output)
-
-# Stateful generation (efficient for long sequences)
-runner.reset_state()
-prompt_ids = tokenizer.encode("Tell me a story").tolist()
-current_ids = prompt_ids
-for i in range(50):  # Generate 50 tokens
-    next_token = runner.generate_next_token(
-        mx.array([current_ids], dtype=mx.int64),
-        temperature=0.8
-    )
-    current_ids = [int(next_token)]
-    print(tokenizer.decode([int(next_token)]), end='', flush=True)
-```
-
-## Performance
-
-xLSTM-Metal leverages Apple Silicon's unified memory architecture and Metal acceleration through MLX:
-
-- **Unified Memory**: Direct GPU access without CPU-GPU data transfers
-- **MLX Optimization**: Lazy evaluation and optimized kernel fusion
-- **Efficient Execution**: Sequential block processing with minimal overhead
-- **Memory Efficient**: Stateful generation reduces recomputation
-
-Performance characteristics depend on model size, sequence length, and hardware generation (M1/M2/M3/M4).
-
-Persistent recurrent state and peak inference memory are different quantities. With 32 blocks, 8 heads, and per-head q/k and value dimensions of 256 and 512, float32 matrix state totals 128 MiB per batch item, plus normalizers. Weights, activations, and chunkwise working buffers add to that footprint; latency and peak memory require measurements for the chosen hardware and dtypes.
-
-See [docs/](docs/) for detailed architecture documentation and optimization guides.
-
-## Technical Details
-
-### xLSTM Architecture
-
-The xLSTM family includes the following components. This port's inference stack uses mLSTM; the sLSTM modules belong to its training work:
-
-- **mLSTM (matrix LSTM)**: Matrix memory and covariance update rule
-- **sLSTM (scalar LSTM)**: Scalar memory with exponential gating
-- **Residual Connections**: Skip connections for gradient flow
-- **Layer Normalization**: Stable training and inference
-
-### Mathematical Foundation
-
-xLSTM extends traditional LSTM with:
-
-- Matrix-valued hidden states for increased expressiveness
-- Exponential gating for improved gradient flow
-- Soft attention mechanisms within memory cells
-- Architectural scaling for billion-parameter models
-
-### Implementation Highlights
-
-- **Config-Driven Architecture**: Automatic model creation from JSON configuration
-- **Weight Loading**: Safetensors loading in the inference runner
-- **Memory Efficiency**: Optimized for Apple's unified memory
-- **Type Safety**: Full MLX array type support
-
-## Development
+## Development & Testing
 
 ### Repository Structure
 
 ```
-├── xlstm_metal/              # Core implementation
-│   └── mlx_jit/              # MLX backend (primary)
-│       ├── generate.py       # Generation runner
-│       ├── tokenizer/        # Tokenizer wrapper
-│       ├── models/           # WiredxLSTM model
-│       ├── wiring/           # NCPS auto-wiring
-│       ├── blocks/           # mLSTM/sLSTM blocks
-│       └── utils/            # Config and weight loading
-├── docs/                     # Technical documentation
-├── tests/                    # Test suite
-├── scripts/                  # Utilities and tools
-└── kernel_development/       # Metal kernel experiments
+├── generate.py                          # CLI text generation & interactive runner
+├── serve.py                             # OpenAI-compatible HTTP/SSE API server CLI
+├── run_pytest.py                        # Test suite runner
+├── bench/
+│   └── bench_mlstm_kernels.py           # Metal 4 MPP vs simdgroup_matrix vs MLX benchmark
+├── xlstm_metal/
+│   ├── mlx_jit/                         # Primary MLX + Metal backend
+│   │   ├── generate.py                  # xLSTMRunner (stateful & streaming generation)
+│   │   ├── server.py                    # OpenAI HTTP/SSE engine & RecurrentPrefixCache
+│   │   ├── tokenizer/                   # Checkpoint TokenizerSettings, Jinja & streaming detokenizers
+│   │   ├── models/                      # WiredxLSTM model
+│   │   ├── wiring/                      # NCPS AutoWiring discovery
+│   │   ├── blocks/                      # mLSTM (MPP/simdgroup/loop), sLSTM, RMSNorm, MultiHeadLayerNorm, SoftCap, FFN
+│   │   └── utils/                       # Zero-copy mmap loader, config loader, dtype utils
+│   └── torch_native/                    # PyTorch MPS + custom Metal extension backend
+├── tests/                               # Parity, loader, tokenizer, and server test suites
+├── docs/                                # Architecture and stability documentation
+└── scripts/                             # Model downloaders and benchmark utilities
 ```
 
-### Testing
+### Running Tests
 
 ```bash
-# Run test suite
-python run_pytest.py
+# Run core Metal 4 / simdgroup / HF parity, mmap loader, tokenizer, and OpenAI server suites
+PYTHONPATH=. python run_pytest.py \
+  tests/test_mlstm_metal4_vs_simdgroup.py \
+  tests/test_safetensors_mmap_loader.py \
+  tests/test_tokenizer_settings_and_generation.py \
+  tests/test_openai_server.py -v
 
-# Test specific components
-python -m pytest tests/test_pretrained_inference.py -v
-
-# Test numerical parity
-python -m pytest tests/test_mlx_torch_numerical_parity.py
+# Run full pytest discovery
+PYTHONPATH=. python run_pytest.py
 ```
 
 ### Contributing
 
 This is an independent port to Apple Silicon. Contributions are welcome! Please:
 
-1. Follow the coding style in existing files
-2. Add tests for new features
-3. Update documentation as needed
-4. See [AGENTS.md](AGENTS.md) for development guidelines
+1. Follow the coding style and zero-mock policy in [AGENTS.md](AGENTS.md)
+2. Add tests for new features and numerical fixes
+3. Update documentation and [CHANGELOG.md](CHANGELOG.md) as needed
 
 ## Credits and Attribution
 
 ### This Port
 
-**xLSTM-Metal** is an independent port to Apple Silicon with MLX.
+**xLSTM-Metal** is an independent Apple Silicon port using MLX and Metal.
 
 - **Author**: Sydney Renee
 - **Organization**: The Solace Project
 - **Email**: sydney@solace.ofharmony.ai
 - **Repository**: https://github.com/MLXPorts/xLSTM-metal
 
-This port includes:
-- MLX backend implementation with Metal acceleration
-- NCPS-inspired wiring system for automatic structure discovery
-- Numerical stability fixes and dtype handling improvements
-- Production-ready inference with proper error handling
+### Original Research & Weights
 
-### Original Research
-
-xLSTM was introduced by Beck et al. (2024):
-
-Beck, M., Pöppel, K., Spanring, M., Auer, A., Prudnikova, O., Kopp, M., Klambauer, G., Brandstetter, J., & Hochreiter,
-S. (2024). xLSTM: Extended Long Short-Term Memory. *arXiv preprint arXiv:2405.04517*.
-
-### Model Weights
-
-Official xLSTM-7B model weights provided by [NX-AI](https://huggingface.co/NX-AI/xLSTM-7b) under Apache 2.0 license.
-
-### Framework
-
-Built on [MLX](https://github.com/ml-explore/mlx), Apple's machine learning framework for Apple Silicon.
-
-### Acknowledgments
-
-- NX-AI team for the original xLSTM research and model weights
-- Apple MLX team for the excellent framework
-- Neural Circuit Policies (NCPS) research for inspiring the wiring system design
+- Beck, M., Pöppel, K., Spanring, M., Auer, A., Prudnikova, O., Kopp, M., Klambauer, G., Brandstetter, J., & Hochreiter, S. (2024). *xLSTM: Extended Long Short-Term Memory*. `arXiv:2405.04517`.
+- Beck, M., Pöppel, K., Lippe, P., Kurle, R., Blies, P. M., Klambauer, G., Böck, S., & Hochreiter, S. (2025). *xLSTM 7B: A Recurrent LLM for Fast and Efficient Inference*. `arXiv:2503.13427`.
+- Official xLSTM-7B model weights provided by [NX-AI](https://huggingface.co/NX-AI/xLSTM-7b) under Apache 2.0 license.
+- Built on [MLX](https://github.com/ml-explore/mlx), Apple's machine learning framework for Apple Silicon.
 
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE) for full text.
 
-Model weights from NX-AI are also under Apache 2.0.
-
 ## Citation
-
-If you use this implementation, please cite the original xLSTM paper:
 
 ```bibtex
 @article{beck2024xlstm,
@@ -413,27 +299,31 @@ If you use this implementation, please cite the original xLSTM paper:
   journal={arXiv preprint arXiv:2405.04517},
   year={2024}
 }
+
+@article{beck2025xlstm7b,
+  title={xLSTM 7B: A Recurrent LLM for Fast and Efficient Inference},
+  author={Beck, Maximilian and P{\"o}ppel, Korbinian and Lippe, Phillip and Kurle, Richard and Blies, Patrick M. and Klambauer, G{\"u}nter and B{\"o}ck, Sebastian and Hochreiter, Sepp},
+  journal={arXiv preprint arXiv:2503.13427},
+  year={2025}
+}
 ```
 
 ## Documentation
 
-Complete technical documentation available in [docs/](docs/):
-
+- [Changelog](CHANGELOG.md)
+- [Inference and Memory Status](docs/INFERENCE_STATUS.md)
 - [MLX Architecture Guide](docs/ARCHITECTURE.md)
 - [NCPS Wiring System](docs/NCPS_WIRING.md)
-- [Testing Guide](docs_archive/porting/mlx_metal/MLX_TESTING.md)
+- [Numerical Stability](docs/NUMERICAL_STABILITY.md)
 - [Developer Guide](AGENTS.md)
-- [Complete Fix Summary](docs_archive/debugging/COMPLETE_FIX_SUMMARY.md)
-- [Docstring Enrichment](docs_archive/project_management/DOCSTRING_ENRICHMENT_SUMMARY.md)
 
 ## Requirements
 
-- **Hardware**: Apple Silicon (M1/M2/M3/M4)
-- **OS**: macOS 13.0 or later
-- **Python**: 3.9 or later
-- **MLX**: Latest version from pip
+- **Hardware**: Apple Silicon (M1 / M2 / M3 / M4)
+- **OS**: macOS 13.0+ (Metal 4 `mpp::tensor_ops` kernels activate automatically on supported macOS/Metal toolchains, falling back cleanly to `simdgroup_matrix` otherwise)
+- **Python**: 3.9+
+- **MLX**: Latest release from `pip install mlx`
 
 ---
 
-*This is an unofficial implementation optimized for Apple Silicon. For the original research and reference
-implementation, see the xLSTM paper.*
+*This is an unofficial implementation optimized for Apple Silicon. For the original research and reference implementation, see the xLSTM papers and [NX-AI/xlstm-jax](https://github.com/NX-AI/xlstm-jax).*
