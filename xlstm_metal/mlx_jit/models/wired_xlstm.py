@@ -332,9 +332,11 @@ class WiredxLSTM(nn.Module):
 
         # Output normalization
         if self.wiring.structure['has_out_norm']:
+            if 'norm_eps' not in self.config and 'eps' not in self.config:
+                raise KeyError("WiredxLSTM requires 'norm_eps' (or 'eps') in model config for out_norm")
             self.out_norm = RMSNormCell(
                 dims=self.config['embedding_dim'],
-                eps=self.config.get('norm_eps', 1e-6),
+                eps=self.config.get('norm_eps', self.config.get('eps')),
                 force_float32_reductions=self.norm_reduce_force_float32,
                 param_dtype=self.compute_dtype,
             )

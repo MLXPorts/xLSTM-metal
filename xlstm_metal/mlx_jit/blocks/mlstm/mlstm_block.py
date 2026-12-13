@@ -383,6 +383,19 @@ class mLSTMBlock(nn.Module):
             'state_dtype', resolve_dtype(config.get('inference_state_dtype', 'float32'))
         )
 
+        required = (
+            'embedding_dim',
+            'num_heads',
+            'qk_dim_factor',
+            'v_dim_factor',
+            'gate_soft_cap',
+            'ffn_proj_factor',
+            'norm_eps',
+        )
+        missing = [k for k in required if k not in config]
+        if missing:
+            raise KeyError(f"mLSTMBlock.from_config missing required checkpoint keys: {missing}")
+
         return cls(
             block_index=block_index,
             embedding_dim=config['embedding_dim'],
@@ -390,15 +403,15 @@ class mLSTMBlock(nn.Module):
             qk_dim_factor=config['qk_dim_factor'],
             v_dim_factor=config['v_dim_factor'],
             gate_soft_cap=config['gate_soft_cap'],
-            ffn_proj_factor=config.get('ffn_proj_factor', 2.667),
+            ffn_proj_factor=config['ffn_proj_factor'],
             ffn_round_up_to_multiple_of=config.get('ffn_round_up_to_multiple_of', 64),
             mlstm_round_up_to_multiple_of=config.get('mlstm_round_up_to_multiple_of', 64),
             chunk_size=config.get('chunk_size', 64),
             kernel_mode=config.get('kernel_mode', 'metal_chunkwise'),
-            norm_eps=config.get('norm_eps', 1e-6),
+            norm_eps=config['norm_eps'],
             norm_reduction_force_float32=norm_reduction_force_float32,
             use_bias=config.get('use_bias', False),
-            eps=config.get('eps', 1e-6),
+            eps=config.get('eps', config['norm_eps']),
             sparsity_mask=sparsity_mask,
             compute_dtype=compute_dtype,
             state_dtype=state_dtype,

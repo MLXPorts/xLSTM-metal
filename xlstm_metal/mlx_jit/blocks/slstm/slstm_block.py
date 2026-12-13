@@ -187,17 +187,28 @@ class sLSTMBlock(nn.Module):
         Returns:
             Initialized xLSTMsLSTMCell
         """
+        required = (
+            'embedding_dim',
+            'num_heads',
+            'gate_soft_cap',
+            'ffn_proj_factor',
+            'norm_eps',
+        )
+        missing = [k for k in required if k not in config]
+        if missing:
+            raise KeyError(f"sLSTMBlock.from_config missing required checkpoint keys: {missing}")
+
         return cls(
             block_index=block_index,
             embedding_dim=config['embedding_dim'],
-            num_heads=config.get('num_heads', 4),
+            num_heads=config['num_heads'],
             head_dim=config.get('head_dim', None),
-            gate_soft_cap=config.get('gate_soft_cap', 15.0),
-            ffn_proj_factor=config.get('ffn_proj_factor', 2.667),
+            gate_soft_cap=config['gate_soft_cap'],
+            ffn_proj_factor=config['ffn_proj_factor'],
             ffn_round_up_to_multiple_of=config.get('ffn_round_up_to_multiple_of', 64),
-            norm_eps=config.get('norm_eps', 1e-6),
+            norm_eps=config['norm_eps'],
             use_bias=config.get('use_bias', False),
-            eps=config.get('eps', 1e-6),
+            eps=config.get('eps', config['norm_eps']),
             **kwargs
         )
 

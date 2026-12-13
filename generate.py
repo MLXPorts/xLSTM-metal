@@ -201,6 +201,11 @@ def main():
         default=None,
         help="Worker threads for divide-and-conquer safetensors ingestion (default: auto)",
     )
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="Stream decoded tokens incrementally via the checkpoint streaming detokenizer",
+    )
 
     args = parser.parse_args()
 
@@ -218,49 +223,84 @@ def main():
         max_workers=args.load_workers,
     )
 
-    if args.info:
-        info = runner.get_model_info()
-        print(f"\nModel info:")
-        print(f"  Blocks: {info['num_blocks']}")
-        print(f"  Embedding dim: {info['embedding_dim']}")
-        print(f"  Vocab size: {info['vocab_size']}")
-        print(f"  Heads: {info['num_heads']}")
-        print(f"  Chunk size: {info['chunk_size']}")
-        return
+    try:
+        if args.info:
+            info = runner.get_model_info()
+            print(f"\nModel info:")
+            print(f"  Blocks: {info['num_blocks']}")
+            print(f"  Embedding dim: {info['embedding_dim']}")
+            print(f"  Vocab size: {info['vocab_size']}")
+            print(f"  Heads: {info['num_heads']}")
+            print(f"  Chunk size: {info['chunk_size']}")
+            print(f"  BOS / PAD token IDs: {info['bos_token_id']} / {info['pad_token_id']}")
+            print(f"  Stop tokens (EOG): {info['eos_token_ids']}")
+            print(f"  Chat template: {'yes' if info['has_chat_template'] else 'no'}")
+            return
 
-    # Initialize tokenizer while background prefetch threads warm cold shard pages
-    tokenizer_config = TokenizerConfig(model_path=args.model)
-    tokenizer = TokenizerBlock(tokenizer_config)
+        # Initialize tokenizer while background prefetch threads warm cold shard pages
+        tokenizer_config = TokenizerConfig(model_path=args.model)
+        tokenizer = TokenizerBlock(tokenizer_config)
 
-    if args.interactive:
-        print("Interactive mode (Ctrl+C to exit)")
-        while True:
-            prompt = input("\n> ").strip()
-            if not prompt:
-                continue
+        def _run_once(prompt_text: str) -> None:
+            prompt_ids = tokenizer.encode(prompt_text).tolist()
+            if args.stream:
+                detok = tokenizer.make_detokenizer(skip_special_tokens=True)
+                sys.stdout.write(prompt_text)
+                sys.stdout.flush()
+                for tid in runner.stream_generate(
+                    prompt_ids,
+                    max_tokens=args.max_tokens,
+                    temperature=args.temperature,
+                    top_k=args.top_k,
+                    top_p=args.top_p,
+                ):
+                    detok.add_token(tid)
+                    seg = detok.last_segment
+                    if seg:
+                        sys.stdout.write(seg)
+                        sys.stdout.flush()
+                detok.finalize()
+                seg = detok.last_segment
+                if seg:
+                    sys.stdout.write(seg)
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            else:
+                generated_ids = runner.generate(
+                    prompt_ids,
+                    max_tokens=args.max_tokens,
+                    temperature=args.temperature,
+                    top_k=args.top_k,
+                    top_p=args.top_p,
+                )
+                output = tokenizer.decode(generated_ids)
+                print(output)
 
-            prompt_ids = tokenizer.encode(prompt).tolist()
-            generated_ids = runner.generate(
-                prompt_ids,
-                max_tokens=args.max_tokens,
-                temperature=args.temperature,
-                top_k=args.top_k,
-                top_p=args.top_p
-            )
-            output = tokenizer.decode(generated_ids)
-            print(f"Generated: {output}")
-    else:
-        # Single generation
-        prompt_ids = tokenizer.encode(args.prompt).tolist()
-        generated_ids = runner.generate(
-            prompt_ids,
-            max_tokens=args.max_tokens,
-            temperature=args.temperature,
-            top_k=args.top_k,
-            top_p=args.top_p
-        )
-        output = tokenizer.decode(generated_ids)
-        print(output)
+        if args.interactive:
+            print("Interactive mode (Ctrl+C to exit)")
+            while True:
+                prompt = input("\n> ").strip()
+                if not prompt:
+                    continue
+                if args.stream:
+                    sys.stdout.write("Generated: ")
+                    sys.stdout.flush()
+                    _run_once(prompt)
+                else:
+                    prompt_ids = tokenizer.encode(prompt).tolist()
+                    generated_ids = runner.generate(
+                        prompt_ids,
+                        max_tokens=args.max_tokens,
+                        temperature=args.temperature,
+                        top_k=args.top_k,
+                        top_p=args.top_p,
+                    )
+                    output = tokenizer.decode(generated_ids)
+                    print(f"Generated: {output}")
+        else:
+            _run_once(args.prompt)
+    finally:
+        runner.close()
 
 
 if __name__ == "__main__":

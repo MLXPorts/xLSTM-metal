@@ -10,7 +10,7 @@ configuration from the model directory or HuggingFace Hub.
 import asyncio
 import sys
 from pathlib import Path
-from typing import Callable, Optional, List
+from typing import Callable, FrozenSet, Iterator, Optional, List
 
 import mlx.core as mx
 
@@ -20,6 +20,7 @@ from xlstm_metal.mlx_jit.utils import load_config, resolve_dtype
 from xlstm_metal.mlx_jit.models.wired_xlstm import WiredxLSTM
 from xlstm_metal.mlx_jit.wiring.auto_wiring import create_auto_wiring
 from xlstm_metal.mlx_jit.blocks.soft_cap import soft_cap
+from xlstm_metal.mlx_jit.tokenizer.settings import TokenizerSettings
 
 
 class xLSTMRunner:
@@ -83,13 +84,18 @@ class xLSTMRunner:
         self.num_blocks = self.config['num_blocks']
         self.vocab_size = self.config['vocab_size']
         self.output_logit_soft_cap = self.config['output_logit_soft_cap']
-        self.pad_token_id = self.config.get('pad_token_id')
-        self.bos_token_id = self.config.get('bos_token_id')
-        self.eos_token_id = self.config.get('eos_token_id')
-        self.force_bos_token_insert = self.config.get('force_bos_token_insert', False)
-        self.default_stop_tokens = (
-            [self.eos_token_id] if self.eos_token_id is not None else None
+
+        # Resolve special tokens, EOG stop set, and chat-template metadata from checkpoint files
+        self.tokenizer_settings = TokenizerSettings.from_model_dir(
+            self.model_path, model_config=self.config
         )
+        self.pad_token_id = self.tokenizer_settings.pad_token_id
+        self.bos_token_id = self.tokenizer_settings.bos_token_id
+        self.eos_token_id = self.tokenizer_settings.eos_token_id
+        self.eos_token_ids: FrozenSet[int] = self.tokenizer_settings.eos_token_ids
+        self.force_bos_token_insert = self.tokenizer_settings.add_bos_token
+        self.add_eos_token = self.tokenizer_settings.add_eos_token
+        self.default_stop_tokens = self.tokenizer_settings.sorted_stop_tokens or None
 
         # Build NCPS wiring/model
         print(f"Creating NCPS auto-wiring ({self.num_blocks} blocks, {self.embedding_dim}d)...")
@@ -136,7 +142,12 @@ class xLSTMRunner:
         loop = asyncio.get_running_loop()
         path = Path(model_path)
         config = await loop.run_in_executor(None, lambda: load_config(str(path)))
-        wiring = await loop.run_in_executor(None, lambda: create_auto_wiring(str(path), config))
+        tok_settings, wiring = await asyncio.gather(
+            loop.run_in_executor(
+                None, lambda: TokenizerSettings.from_model_dir(path, model_config=config)
+            ),
+            loop.run_in_executor(None, lambda: create_auto_wiring(str(path), config)),
+        )
         if show_wiring:
             wiring.print_diagram(include_sensory=False, style=wiring_style)
 
@@ -151,13 +162,14 @@ class xLSTMRunner:
         runner.num_blocks = config['num_blocks']
         runner.vocab_size = config['vocab_size']
         runner.output_logit_soft_cap = config['output_logit_soft_cap']
-        runner.pad_token_id = config.get('pad_token_id')
-        runner.bos_token_id = config.get('bos_token_id')
-        runner.eos_token_id = config.get('eos_token_id')
-        runner.force_bos_token_insert = config.get('force_bos_token_insert', False)
-        runner.default_stop_tokens = (
-            [runner.eos_token_id] if runner.eos_token_id is not None else None
-        )
+        runner.tokenizer_settings = tok_settings
+        runner.pad_token_id = tok_settings.pad_token_id
+        runner.bos_token_id = tok_settings.bos_token_id
+        runner.eos_token_id = tok_settings.eos_token_id
+        runner.eos_token_ids = tok_settings.eos_token_ids
+        runner.force_bos_token_insert = tok_settings.add_bos_token
+        runner.add_eos_token = tok_settings.add_eos_token
+        runner.default_stop_tokens = tok_settings.sorted_stop_tokens or None
         runner.wiring = wiring
         runner.model = WiredxLSTM(
             wiring=wiring,
@@ -390,6 +402,40 @@ class xLSTMRunner:
 
         return next_token
 
+    def stream_generate(
+            self,
+            prompt_ids: List[int],
+            max_tokens: int = 100,
+            temperature: float = 1.0,
+            top_k: Optional[int] = None,
+            top_p: Optional[float] = None,
+            stop_tokens: Optional[List[int]] = None,
+    ) -> Iterator[int]:
+        """Yield newly generated token IDs one by one until ``max_tokens`` or EOG stop."""
+        self.reset_state()
+
+        prompt_tokens = self._prepare_prompt(prompt_ids)
+        current_ids = mx.array(prompt_tokens, dtype=mx.int32).reshape(1, -1)
+
+        effective_stop = (
+            {int(t) for t in stop_tokens}
+            if stop_tokens is not None
+            else set(self.eos_token_ids)
+        )
+
+        for _ in range(max_tokens):
+            next_token = self.generate_next_token(
+                current_ids,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+            )
+            token_id = int(next_token.item())
+            yield token_id
+            if token_id in effective_stop:
+                break
+            current_ids = mx.reshape(next_token, (1, 1))
+
     def generate(
             self,
             prompt_ids: List[int],
@@ -408,45 +454,23 @@ class xLSTMRunner:
             temperature: Sampling temperature
             top_k: Top-k sampling
             top_p: Nucleus sampling threshold
-            stop_tokens: List of token IDs to stop on
+            stop_tokens: List of token IDs to stop on (defaults to full checkpoint EOG set)
 
         Returns:
             List of generated token IDs (including prompt)
         """
-        # Reset state for new generation
-        self.reset_state()
-
-        # Convert prompt to array [1, S]
         prompt_tokens = self._prepare_prompt(prompt_ids)
-        prompt_array = mx.array(prompt_tokens, mx.int64)
-        generated = prompt_array
-        current_ids = mx.expand_dims(prompt_array, axis=0)
-        effective_stop_tokens = stop_tokens if stop_tokens is not None else self.default_stop_tokens
-        stop_tokens_arr = (
-            mx.array(effective_stop_tokens, dtype=mx.int64)
-            if effective_stop_tokens is not None else None
-        )
-
-        # Generate tokens
-        for _ in range(max_tokens):
-            next_token = self.generate_next_token(
-                current_ids,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p
-            )
-
-            next_token_vector = mx.reshape(next_token, (1,))
-            generated = mx.concatenate([generated, next_token_vector])
-
-            # Check for stop tokens
-            if stop_tokens_arr is not None and mx.any(next_token == stop_tokens_arr).tolist():
-                break
-
-            # Update input for next iteration (only use last token for stateful generation)
-            current_ids = mx.reshape(next_token, (1, 1))
-
-        return generated.tolist()
+        generated = list(prompt_tokens)
+        for token_id in self.stream_generate(
+            prompt_ids,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            stop_tokens=stop_tokens,
+        ):
+            generated.append(token_id)
+        return generated
 
     def get_model_info(self) -> dict:
         """
@@ -477,11 +501,14 @@ class xLSTMRunner:
             'pad_token_id': self.pad_token_id,
             'bos_token_id': self.bos_token_id,
             'eos_token_id': self.eos_token_id,
+            'eos_token_ids': sorted(self.eos_token_ids),
             'force_bos_token_insert': self.force_bos_token_insert,
+            'add_eos_token': self.add_eos_token,
+            'has_chat_template': self.tokenizer_settings.has_chat_template,
         }
 
     def _prepare_prompt(self, prompt_ids) -> List[int]:
-        """Normalize prompt IDs and enforce BOS/stop-token defaults."""
+        """Normalize prompt IDs and enforce checkpoint BOS/EOS prefix/suffix rules."""
         if prompt_ids is None:
             tokens: List[int] = []
         elif hasattr(prompt_ids, "tolist"):
@@ -501,9 +528,17 @@ class xLSTMRunner:
         ):
             tokens = [int(self.bos_token_id)] + tokens
 
+        if (
+            tokens
+            and getattr(self, "add_eos_token", False)
+            and self.eos_token_id is not None
+            and tokens[-1] != int(self.eos_token_id)
+        ):
+            tokens = tokens + [int(self.eos_token_id)]
+
         if not tokens:
             raise ValueError(
-                "Prompt is empty and no BOS token was available in config.json."
+                "Prompt is empty and no BOS token was available in checkpoint config."
             )
 
         return tokens

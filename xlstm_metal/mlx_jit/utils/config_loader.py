@@ -166,6 +166,40 @@ def load_config(model_path: str) -> Dict[str, Any]:
     with open(config_path) as f:
         config = json.load(f)
 
+    # Merge companion generation_config.json (matching mlx_lm.utils.load_config)
+    gen_config_path = config_path.with_name("generation_config.json")
+    if gen_config_path.exists():
+        with open(gen_config_path) as f:
+            gen_config = json.load(f)
+        if not isinstance(gen_config, dict):
+            raise ValueError(f"Expected JSON object in {gen_config_path}")
+        for key in ("bos_token_id", "pad_token_id"):
+            if gen_config.get(key) is not None:
+                if config.get(key) is not None and config[key] != gen_config[key]:
+                    raise ValueError(
+                        f"Conflicting '{key}' between config.json ({config[key]!r}) "
+                        f"and generation_config.json ({gen_config[key]!r})"
+                    )
+                config[key] = gen_config[key]
+        if gen_config.get("eos_token_id") is not None:
+            config["eos_token_id"] = gen_config["eos_token_id"]
+
+    # Validate required architectural fields (never silently fabricate checkpoint geometry)
+    required_keys = (
+        "embedding_dim",
+        "vocab_size",
+        "num_blocks",
+        "num_heads",
+        "qk_dim_factor",
+        "v_dim_factor",
+        "ffn_proj_factor",
+        "gate_soft_cap",
+        "norm_eps",
+    )
+    missing = [k for k in required_keys if k not in config]
+    if missing:
+        raise ValueError(f"Missing required model config fields in {config_path}: {missing}")
+
     # Compute derived dimensions - integer arithmetic only
     embedding_dim = config['embedding_dim']
     qk_factor = config['qk_dim_factor']
@@ -182,7 +216,7 @@ def load_config(model_path: str) -> Dict[str, Any]:
     config['qk_head_dim'] = config['qk_dim'] // config['num_heads']
     config['v_head_dim'] = config['v_dim'] // config['num_heads']
 
-    # fill canonical defaults when missing
+    # Fill runtime-only defaults (never architectural hyperparameters or token IDs)
     config.setdefault('chunkwise_kernel', 'chunkwise--native_autograd')
     config.setdefault('sequence_kernel', 'native_sequence__native')
     config.setdefault('step_kernel', 'native')
@@ -192,6 +226,7 @@ def load_config(model_path: str) -> Dict[str, Any]:
     config.setdefault('return_last_states', True)
     config.setdefault('autocast_kernel_dtype', 'bfloat16')
     config.setdefault('inference_state_dtype', 'float32')
+    config.setdefault('use_bias', False)
 
     return config
 
