@@ -27,14 +27,22 @@ jobs:
     name: Validate & Publish @thesolaceproject/xlstm-metal
     runs-on: ubuntu-latest
     steps:
+      # Self-contained checkout & Node setup (zero external actions, compatible
+      # with repository/org `allowed_actions: local_only` security policy).
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          git fetch --depth=1 --no-tags origin "$SHA"
+          git checkout --detach FETCH_HEAD
+          echo "Checked out ${REPO}@${SHA}"
+          node -v
+          npm -v
 
       - name: Validate package metadata & tag alignment
         id: meta
@@ -44,7 +52,7 @@ jobs:
           INPUT_DIST_TAG: ${{ inputs.dist_tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          node - <<'EOF'
+          node --input-type=module - <<'EOF'
           import fs from "node:fs";
 
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
@@ -94,7 +102,7 @@ jobs:
 
       - name: Verify tarball contents & secret hygiene
         run: |
-          node - <<'EOF'
+          node --input-type=module - <<'EOF'
           import { execFileSync } from "node:child_process";
 
           const raw = execFileSync("npm", ["pack", "--dry-run", "--json"], {
@@ -144,5 +152,11 @@ jobs:
               echo "::error::NPM_TOKEN secret is not configured in repository secrets"
               exit 1
             fi
+            cat > "$HOME/.npmrc" <<'NPMRC'
+          registry=https://registry.npmjs.org/
+          //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}
+          NPMRC
+            trap 'rm -f "$HOME/.npmrc"' EXIT
+            npm whoami --registry=https://registry.npmjs.org/
             npm publish --access public --tag "$DIST_TAG"
           fi
