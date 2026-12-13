@@ -475,14 +475,17 @@ def mlstm_recurrent_step_loop_metal(
     state: Optional[Tuple[mx.array, mx.array, mx.array]] = None,
     eps: float = 1e-6,
     state_dtype: Optional[mx.Dtype] = None,
-    split_denom: Optional[bool] = None,
+    split_denom: bool = False,
 ) -> Tuple[mx.array, Tuple[mx.array, mx.array, mx.array]]:
     """Fused register-resident Metal kernel for sequential mLSTM recurrence (S >= 1).
 
-    For multi-step tails with many column strips (``S >= 4`` and ``num_strips >= 8``),
-    defaults to a 1-TG-per-head ``denom[S]`` pre-pass in the same MLX command buffer
-    followed by a ``C``-only register-resident strip loop (bit-exact ``hs / denom``,
-    up to 1.47x faster at ``S = 63``).
+    Defaults to the single-kernel fused path (``split_denom=False``): on Apple
+    Silicon GPUs, recomputing ``n`` inside each ``C``-strip threadgroup avoids
+    an 8-TG serial pre-pass barrier and beats the two-kernel split across the
+    full tail range ``S = 1..63`` (e.g. ``0.436 ms`` vs ``0.601 ms`` at
+    ``S = 63`` on M3 Ultra). ``split_denom=True`` remains selectable as a
+    bit-exact A/B option implementing FlashKern's 1-TG-per-head ``denom[S]``
+    pre-pass + ``C``-only strip loop.
     """
     q = mx.contiguous(q)
     k = mx.contiguous(k)
@@ -522,8 +525,7 @@ def mlstm_recurrent_step_loop_metal(
     params = mx.array([S], dtype=mx.uint32)
     scalar_params = mx.array([float(eps)], dtype=mx.float32)
 
-    use_prepass = split_denom if split_denom is not None else (S >= 4 and num_strips >= 8)
-    if use_prepass:
+    if split_denom:
         k_pre = _get_recurrent_prepass_kernel(in_t, state_t, DHQK, use_init)
         k_c = _get_recurrent_conly_kernel(in_t, state_t, DHQK, DHHV, v_strip, use_init)
         pre_inputs = (

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import math
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -23,9 +26,14 @@ from xlstm_metal.mlx_jit.blocks.mlstm.mlstm_chunkwise.mlstm_parallel_kernel_cell
 )
 from xlstm_metal.mlx_jit.blocks.mlstm.mlstm_chunkwise.mlstm_recurrent_kernel_cell import (
     mLSTMRecurrentKernelCell,
+    mlstm_recurrent_step_loop_metal,
 )
 from xlstm_metal.mlx_jit.blocks.rms_norm import MultiHeadRMSNormCell, RMSNormCell
 from xlstm_metal.mlx_jit.blocks.soft_cap.softcap import SoftCapCell
+from xlstm_metal.mlx_jit.generate import xLSTMRunner
+from xlstm_metal.mlx_jit.models.wired_xlstm import WiredxLSTM
+from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
+from xlstm_metal.mlx_jit.wiring import AutoWiring
 
 
 def _make_inputs(B: int, NH: int, S: int, DHQK: int, DHHV: int, dtype: mx.Dtype, seed: int = 42, gate_scale: float = 1.0):
@@ -193,31 +201,49 @@ def test_save_states_every_nth_chunk_and_extreme_gates(backend):
 
 
 @pytest.mark.parametrize("backend", ["auto", "mpp", "simdgroup"])
-def test_unaligned_sequence_chunkwise_plus_recurrent_tail(backend):
-    """Test S=100, L=64 where mLSTMParallelKernelCell pads/unpads and mLSTMNeuron splits chunk+tail."""
+@pytest.mark.parametrize("use_init", [False, True])
+def test_unaligned_sequence_chunkwise_plus_recurrent_tail(backend, use_init):
+    """Test S=100, L=64 where mLSTMParallelKernelCell runs full chunks + exact recurrent tail."""
     B, NH, S, DHQK, DHHV, L = 1, 4, 100, 64, 128, 64
     q, k, v, i_p, f_p = _make_inputs(B, NH, S, DHQK, DHHV, mx.float32, seed=7, gate_scale=2.0)
+    st_in, st_np = _make_state(B, NH, DHQK, DHHV, mx.float32) if use_init else (None, None)
     h_ref, (c_ref, n_ref, m_ref) = canonical_mlstm_recurrent_sequence(
-        np.array(q), np.array(k), np.array(v), np.array(i_p), np.array(f_p), eps=1e-6
+        np.array(q), np.array(k), np.array(v), np.array(i_p), np.array(f_p), eps=1e-6, state=st_np
     )
 
-    # 1. Padded mLSTMParallelKernelCell on S=100
+    # 1. Direct mLSTMParallelKernelCell on unaligned S=100 must produce exact unpadded carry
     par = mLSTMParallelKernelCell(NH, DHQK, DHHV, chunk_size=L, kernel_backend=backend)
-    h_par, (c_par, n_par, m_par) = par(q, k, v, i_p, f_p)
-    mx.eval(h_par)
+    h_par, (c_par, n_par, m_par) = par(q, k, v, i_p, f_p, st_in)
+    mx.eval(h_par, c_par, n_par, m_par)
     assert h_par.shape == (B, NH, S, DHHV)
     np.testing.assert_allclose(np.array(h_par), h_ref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.array(c_par), c_ref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.array(n_par), n_ref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.array(m_par), m_ref.squeeze(-1), rtol=1e-5, atol=1e-5)
 
-    # 2. Hybrid chunk (0..64) + fused Metal recurrent tail (64..100) like mLSTMNeuron
+    # 2. Manual chunk (0..64) + fused Metal recurrent tail (64..100) must match bit-for-bit
     rec = mLSTMRecurrentKernelCell(NH, DHQK, DHHV, backend="metal")
-    h1, st1 = par(q[:, :, :64, :], k[:, :, :64, :], v[:, :, :64, :], i_p[:, :, :64], f_p[:, :, :64], None)
+    h1, st1 = par(q[:, :, :64, :], k[:, :, :64, :], v[:, :, :64, :], i_p[:, :, :64], f_p[:, :, :64], st_in)
     h2, (c2, n2, m2) = rec(q[:, :, 64:, :], k[:, :, 64:, :], v[:, :, 64:, :], i_p[:, :, 64:], f_p[:, :, 64:], st1)
     h_hyb = mx.concatenate([h1, h2], axis=2)
     mx.eval(h_hyb, c2, n2, m2)
-    np.testing.assert_allclose(np.array(h_hyb), h_ref, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(np.array(c2), c_ref, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(np.array(n2), n_ref, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(np.array(m2), m_ref.squeeze(-1), rtol=1e-5, atol=1e-5)
+    assert np.max(np.abs(np.array(h_par) - np.array(h_hyb))) == 0.0
+    assert np.max(np.abs(np.array(c_par) - np.array(c2))) == 0.0
+    assert np.max(np.abs(np.array(n_par) - np.array(n2))) == 0.0
+    assert np.max(np.abs(np.array(m_par) - np.array(m2))) == 0.0
+
+    # 3. Direct mLSTMParallelKernelCell on S < L (S=37) must also route to exact recurrent tail
+    h_short, (c_short, n_short, m_short) = par(
+        q[:, :, :37, :], k[:, :, :37, :], v[:, :, :37, :], i_p[:, :, :37], f_p[:, :, :37], st_in
+    )
+    h_rec_s, (c_rec_s, n_rec_s, m_rec_s) = rec(
+        q[:, :, :37, :], k[:, :, :37, :], v[:, :, :37, :], i_p[:, :, :37], f_p[:, :, :37], st_in
+    )
+    mx.eval(h_short, c_short, n_short, m_short, h_rec_s, c_rec_s, n_rec_s, m_rec_s)
+    assert np.max(np.abs(np.array(h_short) - np.array(h_rec_s))) == 0.0
+    assert np.max(np.abs(np.array(c_short) - np.array(c_rec_s))) == 0.0
+    assert np.max(np.abs(np.array(n_short) - np.array(n_rec_s))) == 0.0
+    assert np.max(np.abs(np.array(m_short) - np.array(m_rec_s))) == 0.0
 
 
 def test_mlstm_block_prefill_and_decode_parity():
@@ -251,3 +277,259 @@ def test_mlstm_block_prefill_and_decode_parity():
     np.testing.assert_allclose(np.array(y_dec_m), np.array(y_dec_x), rtol=2e-4, atol=2e-4)
     for a, b in zip(st_m2, st_x2):
         np.testing.assert_allclose(np.array(a), np.array(b), rtol=1e-4, atol=1e-4)
+
+
+def test_as_dtype_zero_copy_contract():
+    """Verify as_dtype is a true zero-copy no-op when dtype already matches."""
+    x = mx.ones((256, 256), dtype=mx.float32)
+    mx.eval(x)
+    before = mx.get_active_memory()
+    y = as_dtype(x, mx.float32)
+    mx.eval(y)
+    after = mx.get_active_memory()
+    assert y is x
+    assert after == before
+
+    # Mismatched dtype must convert cleanly
+    z = as_dtype(x, mx.float16)
+    mx.eval(z)
+    assert z.dtype == mx.float16
+
+
+@pytest.mark.parametrize("L", [16, 64])
+def test_log1p_saturated_forget_gates_and_single_source_vecB(L):
+    """Saturated f=15.0 must stay accurate to <1e-10 via 4-term log1p polynomial, and simdgroup/mpp vecB must match bit-for-bit."""
+    B, NH, NC, DHQK, DHHV = 1, 2, 2, 64, 128
+    S = NC * L
+    mx.random.seed(5)
+    k = mx.random.normal((B, NH, S, DHQK))
+    v = mx.random.normal((B, NH, S, DHHV))
+    i_p = mx.zeros((B, NH, S))
+    f_p = mx.full((B, NH, S), 15.0, dtype=mx.float32)
+    mx.eval(k, v, i_p, f_p)
+
+    cs_sg, ns_sg, ms_sg, vb_sg = mlstm_chunkwise_recurrent_fw_C_metal(
+        k, v, f_p, i_p, None, None, None, NC, L, backend="simdgroup", return_vecB=True
+    )
+    cs_mp, ns_mp, ms_mp, vb_mp = mlstm_chunkwise_recurrent_fw_C_metal(
+        k, v, f_p, i_p, None, None, None, NC, L, backend="mpp", return_vecB=True
+    )
+    mx.eval(cs_sg, ns_sg, ms_sg, vb_sg, cs_mp, ns_mp, ms_mp, vb_mp)
+
+    # Exact FP64 logsigmoid(15.0) = -log1p(exp(-15.0))
+    flog_exact = -math.log1p(math.exp(-15.0))
+    ref_vecB = np.cumsum(np.full((L,), flog_exact, dtype=np.float64)).astype(np.float32)
+    vb_sg_np = np.array(vb_sg)
+    vb_mp_np = np.array(vb_mp)
+
+    assert np.max(np.abs(vb_sg_np - vb_mp_np)) == 0.0
+    assert np.max(np.abs(vb_sg_np - ref_vecB[None, None, None, :])) < 1e-10
+
+
+@pytest.mark.parametrize("backend", ["simdgroup", "mpp", "auto"])
+def test_mixed_fp16_compute_fp32_state_chunkwise(backend):
+    """Phase 2 must consume fp32 C states directly alongside fp16 Q/K/V without FP16 state truncation."""
+    B, NH, S, DHQK, DHHV, L = 1, 4, 128, 64, 128, 64
+    q, k, v, i_p, f_p = _make_inputs(B, NH, S, DHQK, DHHV, mx.float16, seed=31, gate_scale=2.0)
+    # Initial C state with fine fp32 precision (and large dynamic range inside fp32)
+    st_in, st_np = _make_state(B, NH, DHQK, DHHV, mx.float32, seed=77)
+    c0, n0, m0 = st_in
+    c0 = c0 * 50.0
+    st_in = (c0, n0, m0)
+    st_np = (np.array(c0), st_np[1], st_np[2])
+    mx.eval(c0)
+
+    h_ref, (c_ref, n_ref, m_ref) = canonical_mlstm_recurrent_sequence(
+        np.array(q.astype(mx.float32)),
+        np.array(k.astype(mx.float32)),
+        np.array(v.astype(mx.float32)),
+        np.array(i_p.astype(mx.float32)),
+        np.array(f_p.astype(mx.float32)),
+        eps=1e-6,
+        state=st_np,
+    )
+
+    cell = mLSTMParallelKernelCell(
+        num_heads=NH,
+        qk_dim_per_head=DHQK,
+        v_dim_per_head=DHHV,
+        chunk_size=L,
+        compute_dtype=mx.float16,
+        state_dtype=mx.float32,
+        kernel_backend=backend,
+    )
+    h_out, (c_out, n_out, m_out) = cell(q, k, v, i_p, f_p, st_in)
+    mx.eval(h_out, c_out, n_out, m_out)
+
+    assert h_out.dtype == mx.float16
+    assert c_out.dtype == mx.float32
+    assert n_out.dtype == mx.float32
+    assert m_out.dtype == mx.float32
+    np.testing.assert_allclose(np.array(h_out.astype(mx.float32)), h_ref, rtol=3e-2, atol=3e-2)
+    np.testing.assert_allclose(np.array(c_out), c_ref, rtol=2e-3, atol=5e-3)
+    np.testing.assert_allclose(np.array(n_out), n_ref, rtol=2e-3, atol=2e-3)
+    np.testing.assert_allclose(np.array(m_out), m_ref.squeeze(-1), rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16])
+@pytest.mark.parametrize("S", [1, 16, 63])
+@pytest.mark.parametrize("use_init", [False, True])
+def test_recurrent_denom_prepass_bit_exact(dtype, S, use_init):
+    """Split denom[S] pre-pass + C-only strip loop must be bit-exact vs single-kernel recurrent loop."""
+    B, NH, DHQK, DHHV = 1, 8, 256, 512
+    q, k, v, i_p, f_p = _make_inputs(B, NH, S, DHQK, DHHV, dtype, seed=19, gate_scale=3.0)
+    st_in, _ = _make_state(B, NH, DHQK, DHHV, mx.float32, seed=29) if use_init else (None, None)
+    c0, n0, m0 = st_in if st_in is not None else (
+        mx.zeros((B, NH, DHQK, DHHV), dtype=mx.float32),
+        mx.zeros((B, NH, DHQK), dtype=mx.float32),
+        mx.zeros((B, NH), dtype=mx.float32),
+    )
+
+    h0, (c_out0, n_out0, m_out0) = mlstm_recurrent_step_loop_metal(
+        q, k, v, i_p, f_p, state=(c0, n0, m0), state_dtype=mx.float32, split_denom=False
+    )
+    h1, (c_out1, n_out1, m_out1) = mlstm_recurrent_step_loop_metal(
+        q, k, v, i_p, f_p, state=(c0, n0, m0), state_dtype=mx.float32, split_denom=True
+    )
+    mx.eval(h0, c_out0, n_out0, m_out0, h1, c_out1, n_out1, m_out1)
+
+    assert np.max(np.abs(np.array(h0.astype(mx.float32)) - np.array(h1.astype(mx.float32)))) == 0.0
+    assert np.max(np.abs(np.array(c_out0) - np.array(c_out1))) == 0.0
+    assert np.max(np.abs(np.array(n_out0) - np.array(n_out1))) == 0.0
+    assert np.max(np.abs(np.array(m_out0) - np.array(m_out1))) == 0.0
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 1e-5), (mx.float16, 3e-3), (mx.bfloat16, 3e-2)])
+@pytest.mark.parametrize("cols", [16, 512, 4096])
+def test_rmsnorm_fused_residual_and_head_major(dtype, tol, cols):
+    """Fused residual+RMSNorm matches separate add+norm, and head_major MultiHeadRMSNorm is bit-exact."""
+    mx.random.seed(13)
+    x = mx.random.normal((2, 4, cols)).astype(dtype)
+    r = mx.random.normal((2, 4, cols)).astype(dtype)
+    norm = RMSNormCell(dims=cols, eps=1e-6, force_float32_reductions=True, param_dtype=dtype)
+    norm.weight = (mx.random.normal((cols,)) * 0.2 + 1.0).astype(mx.float32)
+
+    y_fused, res_fused = norm.forward_with_residual(x, r)
+    res_sep = x + r
+    y_sep = norm(res_sep)
+    mx.eval(y_fused, res_fused, y_sep, res_sep)
+
+    np.testing.assert_allclose(np.array(res_fused.astype(mx.float32)), np.array(res_sep.astype(mx.float32)), rtol=tol, atol=tol)
+    np.testing.assert_allclose(np.array(y_fused.astype(mx.float32)), np.array(y_sep.astype(mx.float32)), rtol=tol, atol=tol)
+
+    # Single-kernel head_major MultiHeadRMSNorm vs transposed reference
+    if cols == 512:
+        h = mx.random.normal((2, 8, 5, 512)).astype(dtype)  # [B, NH, S, DH]
+        mh = MultiHeadRMSNormCell(num_heads=8, head_dim=512, eps=1e-6, force_float32_reductions=True, param_dtype=dtype)
+        mh.weight = (mx.random.normal((8 * 512,)) * 0.2 + 1.0).astype(mx.float32)
+        y_hm = mh(h, head_major=True)  # [B, S, NH*DH]
+        y_ref = mh(h.transpose(0, 2, 1, 3), head_major=False).reshape(2, 5, 8 * 512)
+        mx.eval(y_hm, y_ref)
+        assert np.max(np.abs(np.array(y_hm.astype(mx.float32)) - np.array(y_ref.astype(mx.float32)))) == 0.0
+
+
+def test_last_only_readout_and_no_softmax_sampler(tmp_path):
+    """WiredxLSTM(last_only=True) matches full[:, -1:, :] and generate_next_token handles greedy/top-k/top-p without softmax."""
+    index = {
+        "weight_map": {
+            "backbone.embeddings.weight": "model.safetensors",
+            "backbone.blocks.0.mlstm_layer.q.weight": "model.safetensors",
+            "backbone.blocks.0.ffn.proj_up.weight": "model.safetensors",
+            "backbone.blocks.0.norm_mlstm.weight": "model.safetensors",
+            "backbone.blocks.0.norm_ffn.weight": "model.safetensors",
+            "backbone.out_norm.weight": "model.safetensors",
+            "lm_head.weight": "model.safetensors",
+        }
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    cfg = {
+        "vocab_size": 32,
+        "embedding_dim": 64,
+        "num_heads": 2,
+        "num_blocks": 1,
+        "qk_dim_factor": 0.5,
+        "v_dim_factor": 1.0,
+        "chunk_size": 16,
+        "eps": 1e-6,
+        "norm_eps": 1e-6,
+        "gate_soft_cap": 15.0,
+        "output_logit_soft_cap": 30.0,
+        "ffn_proj_factor": 2.0,
+        "ffn_round_up_to_multiple_of": 32,
+        "mode": "inference",
+    }
+    mx.random.seed(17)
+    wiring = AutoWiring(str(tmp_path), config=cfg)
+    model = WiredxLSTM(wiring=wiring, load_weights=False, compute_dtype=mx.float32, state_dtype=mx.float32)
+    ids = mx.array([[1, 5, 3, 9, 2, 7, 4, 8, 6, 10]], dtype=mx.int32)
+    mx.eval(model.parameters(), ids)
+
+    logits_full, st_full = model(ids, state=None, return_last_states=True, last_only=False)
+    logits_last, st_last = model(ids, state=None, return_last_states=True, last_only=True)
+    mx.eval(logits_full, logits_last)
+
+    assert logits_full.shape == (1, 10, 32)
+    assert logits_last.shape == (1, 1, 32)
+    np.testing.assert_allclose(np.array(logits_last), np.array(logits_full[:, -1:, :]), rtol=1e-5, atol=1e-5)
+    for a, b in zip(st_full[0], st_last[0]):
+        assert np.max(np.abs(np.array(a) - np.array(b))) == 0.0
+
+    # Exercise xLSTMRunner.generate_next_token directly on this real tiny model
+    runner = object.__new__(xLSTMRunner)
+    runner.model = model
+    runner.output_logit_soft_cap = 30.0
+    runner.state = None
+
+    # 1. temperature == 0.0 must pick exact argmax
+    tok_greedy = runner.generate_next_token(ids, temperature=0.0)
+    mx.eval(tok_greedy)
+    expected_argmax = int(mx.argmax(logits_last[0, -1, :]).item())
+    assert int(tok_greedy.item()) == expected_argmax
+
+    # 2. temperature > 0 with top_k=3 must only sample from the top-3 logits
+    runner.state = None
+    top3_vals = mx.topk(logits_last[0, -1, :], k=3)
+    kth = float(mx.min(top3_vals).item())
+    eligible = set(int(i) for i in range(32) if float(logits_last[0, -1, i].item()) >= kth - 1e-6)
+    mx.random.seed(123)
+    for _ in range(10):
+        runner.state = None
+        tok = int(runner.generate_next_token(ids, temperature=0.8, top_k=3).item())
+        assert tok in eligible
+
+    # 3. opt-in top_p < 1.0 still works
+    runner.state = None
+    tok_p = int(runner.generate_next_token(ids, temperature=0.8, top_p=0.5).item())
+    assert 0 <= tok_p < 32
+
+    # 4. negative temperature raises ValueError
+    runner.state = None
+    with pytest.raises(ValueError):
+        runner.generate_next_token(ids, temperature=-0.1)
+
+
+def test_legacy_kernel_threadgroup_bounds_guard():
+    """Legacy scalar wrappers must reject tile/chunk sizes that overflow fixed threadgroup arrays."""
+    B, NH, DHQK, DHHV = 1, 1, 32, 32
+    q, k, v, i_p, f_p = _make_inputs(B, NH, 128, DHQK, DHHV, mx.float32, seed=3)
+
+    with pytest.raises(ValueError, match="<=64"):
+        mlstm_chunkwise_recurrent_fw_C_metal(k, v, f_p, i_p, None, None, None, 1, 128, backend="legacy")
+
+    with pytest.raises(ValueError, match="<=16"):
+        mlstm_chunkwise_recurrent_fw_C_metal(
+            k[:, :, :64, :], v[:, :, :64, :], f_p[:, :, :64], i_p[:, :, :64],
+            None, None, None, 1, 64, siz_b_DHQK=32, backend="legacy"
+        )
+
+    cs, ns, ms = mlstm_chunkwise_recurrent_fw_C_metal(
+        k[:, :, :64, :], v[:, :, :64, :], f_p[:, :, :64], i_p[:, :, :64],
+        None, None, None, 1, 64, backend="simdgroup"
+    )
+    vecB = mx.zeros((B, NH, 1, 64), dtype=mx.float32)
+    with pytest.raises(ValueError, match="<= ?16"):
+        mlstm_chunkwise_parallel_fw_Hintra_metal(
+            q[:, :, :64, :], k[:, :, :64, :], v[:, :, :64, :],
+            cs, ns, ms, i_p[:, :, :64].reshape(B, NH, 1, 64), vecB,
+            1, 64, DHQK ** -0.5, siz_b_LQ=32, backend="legacy"
+        )
