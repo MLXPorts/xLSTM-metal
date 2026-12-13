@@ -8,66 +8,26 @@ Production-ready xLSTM (Extended LSTM) implementation optimized for Apple Silico
 
 ## Quick Start
 
-### Via npm (`@thesolaceproject/xlstm-metal`)
-
 ```bash
-# Install globally (or run directly via npx)
-npm install -g @thesolaceproject/xlstm-metal
+# Install from PyPI (Apple Silicon)
+pip install xlstm-metal
+# Or run without installing via uvx
+uvx xlstm-metal --version
 
-# One-time Apple Silicon Python/MLX venv setup (~/.cache/xlstm-metal/venv)
-xlstm-metal setup
-xlstm-metal doctor
+# Inspect checkpoint architecture & EOG stop tokens (header-only, no weights loaded)
+xlstm-metal info --model ./xlstm_7b_model
+
+# Generate text (streaming via checkpoint detokenizer)
+xlstm-metal generate --model ./xlstm_7b_model --prompt "The capital of France is" --max-tokens 50 --stream
+
+# Interactive CLI mode
+xlstm-metal generate --model ./xlstm_7b_model --interactive
 
 # Start the OpenAI-compatible HTTP/SSE server
 xlstm-metal serve --model ./xlstm_7b_model --port 8080 --max-tokens-cap 512 --repetition-penalty 1.15
-
-# Or generate directly from the CLI
-xlstm-metal generate --model ./xlstm_7b_model --prompt "The capital of France is" --max-tokens 50 --stream
 ```
 
-### Via Python
-
-```bash
-# Core runtime dependencies (Apple Silicon)
-pip install mlx numpy tokenizers jinja2
-
-# Generate text (streaming via checkpoint detokenizer)
-python generate.py --model xlstm_7b_model --prompt "The capital of France is" --max-tokens 50 --stream
-
-# Interactive CLI mode
-python generate.py --model xlstm_7b_model --interactive
-
-# Inspect checkpoint architecture & EOG stop tokens (header-only, no weights loaded)
-python generate.py --model xlstm_7b_model --info
-
-# Start the OpenAI-compatible HTTP/SSE server
-python serve.py --model xlstm_7b_model --port 8080 --max-tokens-cap 512 --repetition-penalty 1.15
-```
-
-## Node / TypeScript SDK
-
-```ts
-import { startServer } from "@thesolaceproject/xlstm-metal";
-
-const server = await startServer({
-  model: "./xlstm_7b_model",
-  port: 0, // ephemeral port, or fixed e.g. 8080
-  maxTokensCap: 512,
-  repetitionPenalty: 1.15,
-});
-
-try {
-  for await (const chunk of server.client.streamChatCompletion({
-    messages: [{ role: "user", content: "What is the capital of France?" }],
-    temperature: 0.0,
-  })) {
-    const delta = chunk.choices[0]?.delta?.content;
-    if (delta) process.stdout.write(delta);
-  }
-} finally {
-  await server.close();
-}
-```
+*(From a source checkout, `python generate.py ...` and `python serve.py ...` work identically.)*
 
 ## Simple Python API
 
@@ -232,15 +192,17 @@ Generated Tokens
 ## Installation
 
 ```bash
-# Clone repository
+# Install from PyPI (Apple Silicon)
+pip install xlstm-metal
+
+# Optional extras: PyTorch MPS backend, HuggingFace parity tests, dev tools
+pip install "xlstm-metal[torch]"
+pip install "xlstm-metal[hf,dev]"
+
+# Or install editable from source
 git clone https://github.com/MLXPorts/xLSTM-metal.git
 cd xLSTM-metal
-
-# Install core MLX runtime dependencies
-pip install mlx numpy tokenizers jinja2
-
-# Optional: HuggingFace Hub downloads, PyTorch/HF parity tests, and server test client
-pip install huggingface_hub torch transformers pytest httpx
+pip install -e .
 
 # Download xLSTM-7B from HuggingFace (~27.5 GB FP32 across 6 shards)
 python scripts/downloads/download_model.py

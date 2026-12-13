@@ -1,0 +1,14 @@
+include LICENSE NOTICE README.md CHANGELOG.md AUTHORS.md CREDITS.md pyproject.toml
+recursive-include xlstm_metal *.py *.metal *.mm py.typed
+prune xlstm_metal/torch_native/tests
+prune xlstm_metal/mlx_jit/tests
+prune tests
+prune docs
+prune docs_archive
+prune bench
+prune scripts
+prune kernel_development
+prune quarantine
+prune model_cache
+prune xlstm_7b_model
+global-exclude __pycache__ *.py[cod] .DS_Store .env .env.*

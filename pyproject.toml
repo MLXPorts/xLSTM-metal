@@ -1,34 +1,35 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "xlstm-metal"
 version = "0.4.0"
-description = "High-performance xLSTM-7B implementation for Apple Silicon with MAD framework and optimized Metal kernels"
+description = "High-performance xLSTM for Apple Silicon with MLX, Metal 4 / simdgroup kernels, zero-copy mmap safetensors loading, and OpenAI-compatible HTTP/SSE server"
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [
-    { name = "Sydney Renee", email = "sydney@solaceharmony.com" },
+    { name = "Sydney Renee", email = "sydney@solace.ofharmony.ai" },
 ]
 maintainers = [
-    { name = "Sydney Renee", email = "sydney@solaceharmony.com" },
+    { name = "Sydney Renee", email = "sydney@solace.ofharmony.ai" },
 ]
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 keywords = [
     "xlstm",
-    "mLSTM",
+    "mlstm",
     "metal",
+    "metal4",
     "apple-silicon",
     "mlx",
-    "neural-architecture",
-    "mad-framework",
     "ncps",
-    "transformers",
+    "safetensors",
+    "openai-compatible",
     "deep-learning",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Operating System :: MacOS :: MacOS X",
@@ -38,27 +39,33 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Environment :: GPU",
 ]
 dependencies = [
     "mlx>=0.20.0",
-    "numpy>=1.21.0",
-    "safetensors>=0.4.0",
-    "transformers>=4.39.0",
+    "numpy>=1.24.0",
+    "tokenizers>=0.19.0",
+    "jinja2>=3.1.0",
+    "huggingface-hub>=0.24.0",
 ]
 
 [project.optional-dependencies]
 torch = [
     "torch>=2.0.0",
 ]
+hf = [
+    "transformers>=4.48.0",
+    "torch>=2.0.0",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
-    "black>=23.0.0",
-    "ruff>=0.1.0",
+    "httpx>=0.27.0",
+    "build>=1.2.0",
+    "twine>=5.1.0",
+    "ruff>=0.4.0",
     "mypy>=1.0.0",
 ]
 docs = [
@@ -67,22 +74,39 @@ docs = [
     "myst-parser>=1.0.0",
 ]
 all = [
-    "xlstm-metal[torch,dev,docs]",
+    "xlstm-metal[torch,hf,dev,docs]",
 ]
 
+[project.scripts]
+xlstm-metal = "xlstm_metal.cli:main"
+xlstm-generate = "xlstm_metal.cli:generate_main"
+xlstm-serve = "xlstm_metal.cli:serve_main"
+
 [project.urls]
-Homepage = "https://github.com/MLXPorts/xLSTM-Metal"
-Repository = "https://github.com/MLXPorts/xLSTM-Metal"
-Documentation = "https://github.com/MLXPorts/xLSTM-Metal/docs/XLSTM_MLX_ARCHITECTURE.md"
-"Bug Reports" = "https://github.com/MLXPorts/xLSTM-Metal/issues"
+Homepage = "https://github.com/MLXPorts/xLSTM-metal"
+Repository = "https://github.com/MLXPorts/xLSTM-metal"
+Documentation = "https://github.com/MLXPorts/xLSTM-metal/blob/main/docs/ARCHITECTURE.md"
+Changelog = "https://github.com/MLXPorts/xLSTM-metal/blob/main/CHANGELOG.md"
+"Bug Reports" = "https://github.com/MLXPorts/xLSTM-metal/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["xlstm_metal*"]
-exclude = ["tests*", "docs*", "scripts*"]
+exclude = [
+    "tests*",
+    "xlstm_metal.*.tests*",
+    "xlstm_metal.*.*.tests*",
+    "docs*",
+    "docs_archive*",
+    "scripts*",
+    "bench*",
+    "kernel_development*",
+    "quarantine*",
+]
 
 [tool.setuptools.package-data]
 xlstm_metal = ["py.typed"]
+"xlstm_metal.torch_native" = ["**/*.metal", "**/*.mm"]
 
 [tool.black]
 line-length = 100

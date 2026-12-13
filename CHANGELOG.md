@@ -7,15 +7,16 @@ with a commit‑by‑commit digest. Items related to external projects removed f
 
 Highlights
 
-### npm Package (`@thesolaceproject/xlstm-metal`) & CI Publishing
-- **Self-contained npm CLI & typed Node/TS SDK:** Added [package.json](package.json), executable CLI
-  [bin/xlstm-metal.js](bin/xlstm-metal.js) (`serve`, `generate`, `info`, `setup`, `doctor`), runtime/venv resolver
-  [js/runtime.mjs](js/runtime.mjs), and zero-dependency OpenAI/server SDK ([js/index.mjs](js/index.mjs) +
-  [js/index.d.ts](js/index.d.ts)) bundling `xlstm_metal/`, `generate.py`, and `serve.py`.
-- **Automated GitHub Actions publish workflow:** Added [.github/workflows/publish-npm.yml](.github/workflows/publish-npm.yml)
-  triggered on `v*` tags and manual `workflow_dispatch` (with `dry_run` toggle), validating `package.json` /
-  `pyproject.toml` version parity, running `npm run test:js`, verifying tarball hygiene (zero `.env`/weights/caches),
-  and publishing `@thesolaceproject/xlstm-metal` to npm with `--access public`.
+### PyPI Package (`xlstm-metal`) & CI Publishing
+- **Console scripts & lazy top-level exports:** Added [xlstm_metal/cli.py](xlstm_metal/cli.py) exposing installed
+  console entry points `xlstm-metal` (`serve`, `generate`, `info`), `xlstm-generate`, and `xlstm-serve` in
+  [pyproject.toml](pyproject.toml), plus lazy top-level exports and `__version__ = "0.4.0"` in
+  [xlstm_metal/__init__.py](xlstm_metal/__init__.py) and clean wheel/sdist rules in [MANIFEST.in](MANIFEST.in)
+  (including `.metal` and `.mm` kernels while excluding weights, tests, caches, and `.env`).
+- **Self-contained GitHub Actions PyPI workflow:** Added [.github/workflows/publish-pypi.yml](.github/workflows/publish-pypi.yml)
+  triggered on `v*` tags and manual `workflow_dispatch` (with `dry_run` toggle and `pypi`/`testpypi` target),
+  building wheel + sdist, running `twine check --strict`, smoke-testing installed console entry points, and uploading
+  via `PYPI_API_TOKEN` or automatic PyPI OIDC Trusted Publishing (`id-token: write`) with zero external actions.
 
 ### Metal 4, SIMD-Group & Fused MLX Kernels
 - **Competing chunkwise prefill kernels (`mlx_jit`):** Added Metal 4 `mpp::tensor_ops` cooperative-tensor kernels

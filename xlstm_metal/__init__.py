@@ -1,19 +1,48 @@
-"""
-xLSTM for Apple Silicon (MLX)
+"""xLSTM-Metal: High-performance xLSTM for Apple Silicon (MLX & Metal).
 
-High-performance xLSTM inference on Apple Silicon using MLX and Metal.
-Supports any xLSTM model size with automatic config loading from HuggingFace Hub.
+Quick start::
 
-Quick start:
-    >>> from xlstm_metal import xLSTMRunner
-    >>> runner = xLSTMRunner.from_pretrained("NX-AI/xLSTM-7b")
-    >>> output = runner.generate([1, 2, 3], max_tokens=50)
+    from xlstm_metal import xLSTMRunner, TokenizerBlock, TokenizerConfig
+
+    runner = xLSTMRunner("xlstm_7b_model")
+    tokenizer = TokenizerBlock(TokenizerConfig(model_path="xlstm_7b_model"))
 """
 
-# TODO: Re-enable after restructuring
-# from xlstm_metal.inference.mlx import xLSTMRunner
-# from xlstm_metal.wiring.core import MADWiring, BlockSpec, BlockType, BackendType
+from __future__ import annotations
 
-# __all__ = ['xLSTMRunner', 'MADWiring', 'BlockSpec', 'BlockType', 'BackendType']
+from typing import Any
 
-__all__ = []
+__version__ = "0.4.0"
+
+_LAZY_EXPORTS = {
+    "xLSTMRunner": ("xlstm_metal.mlx_jit.generate", "xLSTMRunner"),
+    "WiredxLSTM": ("xlstm_metal.mlx_jit.models.wired_xlstm", "WiredxLSTM"),
+    "ServerConfig": ("xlstm_metal.mlx_jit.server", "ServerConfig"),
+    "xLSTMOpenAIServer": ("xlstm_metal.mlx_jit.server", "xLSTMOpenAIServer"),
+    "TokenizerBlock": ("xlstm_metal.mlx_jit.tokenizer", "TokenizerBlock"),
+    "TokenizerConfig": ("xlstm_metal.mlx_jit.tokenizer", "TokenizerConfig"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module 'xlstm_metal' has no attribute {name!r}")
+    module_name, attr_name = target
+    import importlib
+
+    module = importlib.import_module(module_name)
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+__all__ = [
+    "__version__",
+    "xLSTMRunner",
+    "WiredxLSTM",
+    "ServerConfig",
+    "xLSTMOpenAIServer",
+    "TokenizerBlock",
+    "TokenizerConfig",
+]

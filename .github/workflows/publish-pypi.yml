@@ -1,0 +1,227 @@
+name: Publish PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, validate, and smoke-test wheel/sdist without uploading"
+        type: boolean
+        default: true
+      repository:
+        description: "Target Python package index"
+        type: choice
+        default: pypi
+        options:
+          - pypi
+          - testpypi
+
+concurrency:
+  group: publish-pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Build, Validate & Publish xlstm-metal to PyPI
+    runs-on: ubuntu-latest
+    steps:
+      # Self-contained checkout & build (zero external actions, compatible
+      # with repository/org `allowed_actions: local_only` security policy).
+      - name: Checkout repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          git fetch --depth=1 --no-tags origin "$SHA"
+          git checkout --detach FETCH_HEAD
+          echo "Checked out ${REPO}@${SHA}"
+          python3 --version
+
+      - name: Validate version & tag alignment
+        id: meta
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_REPO: ${{ inputs.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          pyproject = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m_name = re.search(r'^name\s*=\s*"([^"]+)"', pyproject, re.M)
+          m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
+          assert m_name and m_ver, "Missing name/version in pyproject.toml"
+          pkg_name, pkg_ver = m_name.group(1), m_ver.group(1)
+          assert pkg_name == "xlstm-metal", f"Unexpected package name: {pkg_name}"
+
+          init_txt = pathlib.Path("xlstm_metal/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_txt, re.M)
+          assert m_init, "Missing __version__ in xlstm_metal/__init__.py"
+          assert m_init.group(1) == pkg_ver, (
+              f"Version mismatch: pyproject.toml ({pkg_ver}) != xlstm_metal/__init__.py ({m_init.group(1)})"
+          )
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if event_name == "push":
+              expected = f"v{pkg_ver}"
+              assert ref_name == expected, f"Git tag '{ref_name}' must match '{expected}'"
+
+          dry_run = (event_name == "workflow_dispatch") and (os.environ.get("INPUT_DRY_RUN", "true") != "false")
+          target_repo = (os.environ.get("INPUT_REPO") or "pypi").strip()
+          if event_name == "push":
+              target_repo = "pypi"
+
+          print(f"Package:    {pkg_name}=={pkg_ver}")
+          print(f"Target:     {target_repo}")
+          print(f"Dry run:    {dry_run}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={pkg_ver}\n")
+              out.write(f"dry_run={'true' if dry_run else 'false'}\n")
+              out.write(f"repository={target_repo}\n")
+          PY
+
+      - name: Build wheel and sdist & run twine check
+        run: |
+          set -euo pipefail
+          python3 -m venv .build-venv
+          .build-venv/bin/pip install --quiet --upgrade pip build twine
+          .build-venv/bin/python -m build
+          ls -lh dist/
+          .build-venv/bin/twine check --strict dist/*
+
+      - name: Inspect wheel/sdist hygiene & smoke-test CLI entry points
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, tarfile, zipfile
+
+          dist = pathlib.Path("dist")
+          wheels = list(dist.glob("*.whl"))
+          sdists = list(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1 and len(sdists) == 1, f"Expected 1 wheel and 1 sdist, got {wheels}, {sdists}"
+
+          forbidden_re = re.compile(r"(^|/)\.env($|\.)|xlstm_7b_model|__pycache__|\.pyc$|(^|/)tests/")
+          with zipfile.ZipFile(wheels[0]) as zf:
+              whl_files = zf.namelist()
+          bad_whl = [p for p in whl_files if forbidden_re.search(p)]
+          assert not bad_whl, f"Forbidden files in wheel: {bad_whl}"
+          for req in (
+              "xlstm_metal/__init__.py",
+              "xlstm_metal/cli.py",
+              "xlstm_metal/mlx_jit/server.py",
+              "xlstm_metal/mlx_jit/blocks/rms_norm/rmsnorm.py",
+              "xlstm_metal/mlx_jit/utils/safetensors_mmap.py",
+              "xlstm_metal/torch_native/blocks/rms_norm/rms_norm_extension.mm",
+              "xlstm_metal/torch_native/blocks/rms_norm/rms_norm_kernel.metal",
+          ):
+              assert req in whl_files, f"Missing required file in wheel: {req}"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_files = tf.getnames()
+          bad_sdist = [p for p in sdist_files if forbidden_re.search(p)]
+          assert not bad_sdist, f"Forbidden files in sdist: {bad_sdist}"
+          print(f"Wheel OK: {len(whl_files)} files ({wheels[0].stat().st_size / 1024:.1f} KiB)")
+          print(f"Sdist OK: {len(sdist_files)} files ({sdists[0].stat().st_size / 1024:.1f} KiB)")
+          PY
+
+          # Smoke-install built wheel (--no-deps so Linux CI verifies CLI entry points cleanly)
+          python3 -m venv .smoke-venv
+          .smoke-venv/bin/pip install --quiet --no-deps dist/*.whl
+          .smoke-venv/bin/python -c "import xlstm_metal; print('Imported:', xlstm_metal.__version__)"
+          .smoke-venv/bin/xlstm-metal --version
+          .smoke-venv/bin/xlstm-metal --help > /dev/null
+          .smoke-venv/bin/xlstm-generate --help > /dev/null
+          .smoke-venv/bin/xlstm-serve --help > /dev/null
+          echo "All console entry points verified!"
+
+      - name: Upload to PyPI (OIDC Trusted Publishing or API token)
+        env:
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          TARGET_REPO: ${{ steps.meta.outputs.repository }}
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          TEST_PYPI_API_TOKEN: ${{ secrets.TEST_PYPI_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry-run enabled: skipping twine upload to $TARGET_REPO"
+            exit 0
+          fi
+
+          if [ "$TARGET_REPO" = "testpypi" ]; then
+            REPO_URL="https://test.pypi.org/legacy/"
+            MINT_BASE="https://test.pypi.org"
+            TOKEN="${TEST_PYPI_API_TOKEN:-}"
+          else
+            REPO_URL="https://upload.pypi.org/legacy/"
+            MINT_BASE="https://pypi.org"
+            TOKEN="${PYPI_API_TOKEN:-}"
+          fi
+
+          if [ -z "$TOKEN" ]; then
+            echo "No API token secret found; exchanging GitHub OIDC token with ${MINT_BASE} (Trusted Publishing)..."
+            TOKEN=$(python3 - "$MINT_BASE" <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          mint_base = sys.argv[1].rstrip("/")
+
+          # 1. Query target index for expected OIDC audience
+          aud_req = urllib.request.Request(f"{mint_base}/_/oidc/audience")
+          with urllib.request.urlopen(aud_req, timeout=15) as r:
+              audience = json.loads(r.read().decode())["audience"]
+
+          # 2. Request GitHub OIDC JWT for that audience
+          req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+          req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+          if not req_url or not req_tok:
+              raise SystemExit(
+                  "GitHub OIDC environment unavailable and no PYPI_API_TOKEN secret is set. "
+                  "Configure a PyPI Trusted Publisher or set PYPI_API_TOKEN in repo secrets."
+              )
+          sep = "&" if "?" in req_url else "?"
+          oidc_req = urllib.request.Request(
+              f"{req_url}{sep}audience={urllib.parse.quote(audience)}",
+              headers={"Authorization": f"bearer {req_tok}"},
+          )
+          with urllib.request.urlopen(oidc_req, timeout=15) as r:
+              jwt_token = json.loads(r.read().decode())["value"]
+
+          # 3. Mint short-lived PyPI upload token
+          mint_req = urllib.request.Request(
+              f"{mint_base}/_/oidc/mint-token",
+              data=json.dumps({"token": jwt_token}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(mint_req, timeout=15) as r:
+                  minted = json.loads(r.read().decode())["token"]
+          except urllib.error.HTTPError as exc:
+              body = exc.read().decode("utf-8", errors="replace")
+              raise SystemExit(
+                  f"PyPI Trusted Publishing mint failed (HTTP {exc.code}): {body}\n"
+                  f"Add Pending/Trusted Publisher on {mint_base}/manage/account/publishing/ "
+                  f"(owner=MLXPorts, repo=xLSTM-metal, workflow=publish-pypi.yml) "
+                  f"or set PYPI_API_TOKEN secret."
+              )
+          print(minted)
+          PY
+            )
+            echo "::add-mask::${TOKEN}"
+          fi
+
+          TWINE_USERNAME="__token__" \
+          TWINE_PASSWORD="$TOKEN" \
+          .build-venv/bin/twine upload --non-interactive --repository-url "$REPO_URL" dist/*
