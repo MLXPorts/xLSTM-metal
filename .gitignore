@@ -33,6 +33,8 @@ xlstm_7b_model/
 # Local run/benchmark outputs
 runs/
 /vendored/
+node_modules/
+package-lock.json
 
 # Working summaries/analysis docs (not design docs)
 docs/summaries/
