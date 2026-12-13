@@ -8,6 +8,25 @@ Production-ready xLSTM (Extended LSTM) implementation optimized for Apple Silico
 
 ## Quick Start
 
+### Via npm (`@thesolaceproject/xlstm-metal`)
+
+```bash
+# Install globally (or run directly via npx)
+npm install -g @thesolaceproject/xlstm-metal
+
+# One-time Apple Silicon Python/MLX venv setup (~/.cache/xlstm-metal/venv)
+xlstm-metal setup
+xlstm-metal doctor
+
+# Start the OpenAI-compatible HTTP/SSE server
+xlstm-metal serve --model ./xlstm_7b_model --port 8080 --max-tokens-cap 512 --repetition-penalty 1.15
+
+# Or generate directly from the CLI
+xlstm-metal generate --model ./xlstm_7b_model --prompt "The capital of France is" --max-tokens 50 --stream
+```
+
+### Via Python
+
 ```bash
 # Core runtime dependencies (Apple Silicon)
 pip install mlx numpy tokenizers jinja2
@@ -23,6 +42,31 @@ python generate.py --model xlstm_7b_model --info
 
 # Start the OpenAI-compatible HTTP/SSE server
 python serve.py --model xlstm_7b_model --port 8080 --max-tokens-cap 512 --repetition-penalty 1.15
+```
+
+## Node / TypeScript SDK
+
+```ts
+import { startServer } from "@thesolaceproject/xlstm-metal";
+
+const server = await startServer({
+  model: "./xlstm_7b_model",
+  port: 0, // ephemeral port, or fixed e.g. 8080
+  maxTokensCap: 512,
+  repetitionPenalty: 1.15,
+});
+
+try {
+  for await (const chunk of server.client.streamChatCompletion({
+    messages: [{ role: "user", content: "What is the capital of France?" }],
+    temperature: 0.0,
+  })) {
+    const delta = chunk.choices[0]?.delta?.content;
+    if (delta) process.stdout.write(delta);
+  }
+} finally {
+  await server.close();
+}
 ```
 
 ## Simple Python API

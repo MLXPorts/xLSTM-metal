@@ -133,11 +133,11 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    print(f"xLSTM-Metal OpenAI API server listening on {server.base_url}")
-    print(f"  Model ID:      {server.engine.model_id}")
-    print(f"  Stop tokens:   {sorted(server.engine.stop_token_ids)}")
-    print(f"  Chat template: {'yes' if server.engine.has_chat_template else 'no (plain transcript)'}")
-    print(f"  Endpoints:     GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health")
+    print(f"xLSTM-Metal OpenAI API server listening on {server.base_url}", flush=True)
+    print(f"  Model ID:      {server.engine.model_id}", flush=True)
+    print(f"  Stop tokens:   {sorted(server.engine.stop_token_ids)}", flush=True)
+    print(f"  Chat template: {'yes' if server.engine.has_chat_template else 'no (plain transcript)'}", flush=True)
+    print(f"  Endpoints:     GET /v1/models, POST /v1/chat/completions, POST /v1/completions, GET /health", flush=True)
 
     try:
         server.serve_forever()

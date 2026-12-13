@@ -3,9 +3,19 @@
 All notable changes to this project are documented here. Entries are derived from commit history, grouped by release,
 with a commit‑by‑commit digest. Items related to external projects removed from the repo are omitted.
 
-## [Unreleased] - 2026-12-13
+## [0.4.0] - 2026-12-13
 
 Highlights
+
+### npm Package (`@thesolaceproject/xlstm-metal`) & CI Publishing
+- **Self-contained npm CLI & typed Node/TS SDK:** Added [package.json](package.json), executable CLI
+  [bin/xlstm-metal.js](bin/xlstm-metal.js) (`serve`, `generate`, `info`, `setup`, `doctor`), runtime/venv resolver
+  [js/runtime.mjs](js/runtime.mjs), and zero-dependency OpenAI/server SDK ([js/index.mjs](js/index.mjs) +
+  [js/index.d.ts](js/index.d.ts)) bundling `xlstm_metal/`, `generate.py`, and `serve.py`.
+- **Automated GitHub Actions publish workflow:** Added [.github/workflows/publish-npm.yml](.github/workflows/publish-npm.yml)
+  triggered on `v*` tags and manual `workflow_dispatch` (with `dry_run` toggle), validating `package.json` /
+  `pyproject.toml` version parity, running `npm run test:js`, verifying tarball hygiene (zero `.env`/weights/caches),
+  and publishing `@thesolaceproject/xlstm-metal` to npm with `--access public`.
 
 ### Metal 4, SIMD-Group & Fused MLX Kernels
 - **Competing chunkwise prefill kernels (`mlx_jit`):** Added Metal 4 `mpp::tensor_ops` cooperative-tensor kernels
@@ -182,7 +192,7 @@ Commit digest (high‑level)
 - 4915551 Add unified Metal‑optimized xLSTM implementation
 - e7fecd0 Initial commit
 
-[Unreleased]: https://github.com/MLXPorts/xLSTM-metal/compare/3d65774...HEAD
+[0.4.0]: https://github.com/MLXPorts/xLSTM-metal/compare/3d65774...v0.4.0
 [0.3.0]: https://github.com/MLXPorts/xLSTM-metal/releases/tag/v0.3.0
 [0.2.0]: https://github.com/MLXPorts/xLSTM-metal/releases/tag/v0.2.0
 [0.1.0]: https://github.com/MLXPorts/xLSTM-metal/releases/tag/v0.1.0
