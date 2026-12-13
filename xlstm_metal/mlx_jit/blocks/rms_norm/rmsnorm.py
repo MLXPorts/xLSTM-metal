@@ -71,9 +71,11 @@ _RMS_TEMPLATE = r"""
     using accum_t = @ACCUM@;
 
     uint tg_size = params[2];
-    uint global_tid = thread_position_in_grid.x;
-    uint row = global_tid / tg_size;
+    uint row = threadgroup_position_in_grid.x;
     uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
 
     uint rows = params[0];
     uint cols = params[1];
@@ -84,28 +86,36 @@ _RMS_TEMPLATE = r"""
 
     uint base_idx = row * cols;
 
-    threadgroup accum_t partial_sums[256];
     accum_t local_sum = accum_t(0.0);
     for (uint idx = tid; idx < cols; idx += tg_size) {
         accum_t val = accum_t(inp[base_idx + idx]);
         local_sum += val * val;
     }
-    partial_sums[tid] = local_sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid == 0) {
-        accum_t total = accum_t(0.0);
-        for (uint i = 0; i < tg_size; ++i) {
-            total += partial_sums[i];
+    // Lockstep SIMD-group reduction (no threadgroup memory or barrier needed when num_sg == 1)
+    float sg_sum = simd_sum(float(local_sum));
+    float total_sum = sg_sum;
+
+    threadgroup float sg_partials[8];
+    if (num_sg > 1u) {
+        if (simd_lane == 0u) {
+            sg_partials[simd_id] = sg_sum;
         }
-        partial_sums[0] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            float v = (simd_lane < num_sg) ? sg_partials[simd_lane] : 0.0f;
+            float reduced = simd_sum(v);
+            if (simd_lane == 0u) {
+                sg_partials[0] = reduced;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        total_sum = sg_partials[0];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    accum_t sum = partial_sums[0];
-    accum_t mean = sum / accum_t(cols);
+    accum_t mean = accum_t(total_sum) / accum_t(cols);
     accum_t eps = accum_t(eps_param[0]);
-    accum_t rms_inv = accum_t(rsqrt((float)(mean + eps)));
+    accum_t rms_inv = accum_t(rsqrt(float(mean + eps)));
 
     for (uint idx = tid; idx < cols; idx += tg_size) {
         accum_t val = accum_t(inp[base_idx + idx]) * rms_inv;
@@ -153,15 +163,19 @@ class RMSNormMetalKernel(nn.Module):
 
         if dtype == mx.float32:
             scalar = "float"
+            dtype_tag = "fp32"
         elif dtype == mx.bfloat16:
             scalar = "bfloat"
+            dtype_tag = "bf16"
+        elif dtype == mx.float16:
+            scalar = "half"
+            dtype_tag = "fp16"
         else:
-            raise TypeError(f"RMSNorm kernel only supports float32/bfloat16, got {dtype}")
+            raise TypeError(f"RMSNorm kernel only supports float32/float16/bfloat16, got {dtype}")
 
         accum = "float" if force_float32 else scalar
         source = _RMS_TEMPLATE.replace("@SCALAR@", scalar).replace("@ACCUM@", accum)
 
-        dtype_tag = 'fp32' if dtype == mx.float32 else 'bf16'
         kernel = mx.fast.metal_kernel(
             name=f"rms_norm_{dtype_tag}_{int(force_float32)}",
             input_names=["inp", "weight", "eps_param", "params"],
@@ -183,7 +197,11 @@ class RMSNormMetalKernel(nn.Module):
             force_float32: bool,
     ) -> mx.array:
         rows, cols = inputs_2d.shape
-        tg = min(256, cols if cols > 0 else 1)
+        # Always size threadgroup as a multiple of 32 (1..8 SIMD groups) for lockstep simd_sum.
+        if cols <= 32:
+            tg = 32
+        else:
+            tg = min(256, ((cols + 31) // 32) * 32)
         params = mx.array([rows, cols, tg], dtype=mx.uint32)
         kernel = self(inputs_2d.dtype, force_float32)
         threadgroup = (tg, 1, 1)
@@ -282,13 +300,12 @@ class RMSNormCell(nn.Module):
         out_2d = self.kernel.apply(x_2d, weight, eps, force_float32=self.force_float32)
         out = out_2d.reshape(orig_shape).astype(x.dtype)
 
-        if mx.any(mx.isnan(out)).item():
-            raise ValueError(
-                "RMSNormCell produced NaNs; consider enabling norm_reduction_force_float32 "
-                "or using float32 compute_dtype instead of bfloat16"
-            )
-
         if self.debug_compare:
+            if mx.any(mx.isnan(out)).item():
+                raise ValueError(
+                    "RMSNormCell produced NaNs; consider enabling norm_reduction_force_float32 "
+                    "or using float32 compute_dtype instead of bfloat16"
+                )
             self._compare_with_torch(x, out)
 
         return out

@@ -178,9 +178,8 @@ class mLSTMProjectionCell(nn.Module):
         f_preact = self.fgate_proj(x).transpose(0, 2, 1)
 
         if self.gate_soft_cap is not None:
-            cap_tensor = mx.array(self.gate_soft_cap, dtype=i_preact.dtype)
-            i_preact = mx.array(self.soft_cap(i_preact, cap_tensor), dtype=i_preact.dtype)
-            f_preact = mx.array(self.soft_cap(f_preact, cap_tensor), dtype=f_preact.dtype)
+            i_preact = self.soft_cap(i_preact, self.gate_soft_cap)
+            f_preact = self.soft_cap(f_preact, self.gate_soft_cap)
 
         return q, k, v, i_preact, f_preact
 

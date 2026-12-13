@@ -122,12 +122,13 @@ class SoftCapKernel(nn.Module):
         super().__init__()
         self._kernels: dict[mx.Dtype, Optional[mx.fast.metal_kernel]] = {
             mx.float32: None,
+            mx.float16: None,
             mx.bfloat16: None,
         }
 
     def build(self, dtype: mx.Dtype) -> mx.fast.metal_kernel:
         if dtype not in self._kernels:
-            raise TypeError(f"SoftCap kernel only supports float32/bfloat16, got {dtype}")
+            raise TypeError(f"SoftCap kernel only supports float32/float16/bfloat16, got {dtype}")
 
         cached = self._kernels[dtype]
         if cached is not None:
@@ -137,6 +138,10 @@ class SoftCapKernel(nn.Module):
             scalar = "float"
             cast = "y"
             name = "soft_cap_fp32"
+        elif dtype == mx.float16:
+            scalar = "half"
+            cast = "half(y)"
+            name = "soft_cap_fp16"
         else:  # dtype == mx.bfloat16
             scalar = "bfloat"
             cast = "bfloat(y)"
@@ -227,21 +232,25 @@ class SoftCapCell(nn.Module):
         if cap is None:
             return x
 
-        cap_tensor = mx.array(cap, dtype=x.dtype)
-        zero = mx.zeros_like(cap_tensor)
-        if bool(mx.less_equal(cap_tensor, zero).item()):
-            raise ValueError("cap_value must be positive")
+        if isinstance(cap, (int, float)):
+            if cap <= 0:
+                raise ValueError("cap_value must be positive")
+            cap_tensor = mx.array([float(cap)], dtype=x.dtype)
+        else:
+            cap_tensor = mx.array(cap, dtype=x.dtype).reshape(1)
 
         kernel = self.kernel(x.dtype)
-        x_arr = mx.array(x, dtype=x.dtype)
+        x_arr = x if x.dtype in self.kernel._kernels else mx.array(x, dtype=x.dtype)
         x_flat = x_arr.reshape(-1)
-        shape_arr = mx.array([x_flat.size], dtype=mx.uint32)
+        n = int(x_flat.size)
+        shape_arr = mx.array([n], dtype=mx.uint32)
 
-        grid = (x_flat.size, 1, 1)
-        threadgroup = (256, 1, 1)
+        tg = 32 if n <= 32 else min(256, ((n + 31) // 32) * 32)
+        grid = (((n + tg - 1) // tg) * tg, 1, 1)
+        threadgroup = (tg, 1, 1)
 
         (out_flat,) = kernel(
-            inputs=[x_flat, cap_tensor.reshape(1), shape_arr],
+            inputs=[x_flat, cap_tensor, shape_arr],
             output_shapes=[x_flat.shape],
             output_dtypes=[x.dtype],
             grid=grid,
