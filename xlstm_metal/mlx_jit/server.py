@@ -111,12 +111,21 @@ def _format_plain_transcript(
         if role == "system":
             if content:
                 lines.append(content)
-        elif role == "user":
-            lines.append(f"{user_label}: {content}")
-        elif role == "assistant":
-            lines.append(f"{assistant_label}: {content}")
         else:
-            lines.append(f"{role.capitalize()}: {content}")
+            if role == "user":
+                label = user_label
+            elif role == "assistant":
+                label = assistant_label
+            else:
+                label = role.capitalize()
+            # Strip leading ASCII spaces so historical assistant turns never
+            # double up the single delimiter space after "Label:" and snowball
+            # across turns (preserving leading newlines/tabs).
+            body = content.lstrip(" ")
+            if not body or body.startswith("\n"):
+                lines.append(f"{label}:{body}")
+            else:
+                lines.append(f"{label}: {body}")
 
     if not messages or messages[-1]["role"] != "assistant":
         lines.append(f"{assistant_label}:")
@@ -335,6 +344,7 @@ class xLSTMAPIEngine:
         repetition_penalty: Optional[float] = None,
         presence_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
+        strip_leading_space: bool = False,
     ) -> Iterator[GenerationChunk]:
         """Enqueue generation on the dedicated MLX worker thread and stream chunks back."""
         if self._closed:
@@ -367,6 +377,7 @@ class xLSTMAPIEngine:
             "repetition_penalty": rp,
             "presence_penalty": float(presence_penalty),
             "frequency_penalty": float(frequency_penalty),
+            "strip_leading_space": bool(strip_leading_space),
         }
         self._job_queue.put((params, out_q, cancel_ev))
         try:
@@ -393,6 +404,7 @@ class xLSTMAPIEngine:
         repetition_penalty: float,
         presence_penalty: float,
         frequency_penalty: float,
+        strip_leading_space: bool,
         cancel_ev: threading.Event,
     ) -> Iterator[GenerationChunk]:
         """Execute generation on the dedicated MLX GPU thread with prefix-state caching."""
@@ -429,6 +441,7 @@ class xLSTMAPIEngine:
 
         generated_ids: List[int] = []
         pending = ""
+        leading_space_pending = bool(strip_leading_space)
         finish_reason: Optional[str] = None
         prompt_end_state: Optional[List[Any]] = None
 
@@ -454,7 +467,12 @@ class xLSTMAPIEngine:
             detok.add_token(tid)
             seg = detok.last_segment
             if seg:
-                pending += seg
+                if leading_space_pending:
+                    leading_space_pending = False
+                    if seg.startswith(" "):
+                        seg = seg[1:]
+                if seg:
+                    pending += seg
 
             matched_stop_idx = -1
             for s in stops:
@@ -480,7 +498,12 @@ class xLSTMAPIEngine:
                 detok.finalize()
                 tail = detok.last_segment
                 if tail:
-                    pending += tail
+                    if leading_space_pending:
+                        leading_space_pending = False
+                        if tail.startswith(" "):
+                            tail = tail[1:]
+                    if tail:
+                        pending += tail
                 matched_stop_idx = -1
                 for s in stops:
                     idx = pending.find(s)
@@ -528,7 +551,12 @@ class xLSTMAPIEngine:
             detok.finalize()
             tail = detok.last_segment
             if tail:
-                pending += tail
+                if leading_space_pending:
+                    leading_space_pending = False
+                    if tail.startswith(" "):
+                        tail = tail[1:]
+                if tail:
+                    pending += tail
             matched_stop_idx = -1
             for s in stops:
                 idx = pending.find(s)
@@ -704,6 +732,7 @@ def _make_handler_class(engine: xLSTMAPIEngine, cors_origin: str):
                 frequency_penalty = float(body.get("frequency_penalty", 0.0))
                 stop_strings = _parse_stop_param(body.get("stop"))
 
+                strip_leading_space = False
                 if is_chat:
                     messages = _normalize_messages(body.get("messages"))
                     chat_kwargs = body.get("chat_template_kwargs")
@@ -716,6 +745,9 @@ def _make_handler_class(engine: xLSTMAPIEngine, cors_origin: str):
                         messages,
                         chat_template_kwargs=chat_kwargs,
                         role_mapping=role_mapping,
+                    )
+                    strip_leading_space = (not engine.has_chat_template) and (
+                        not messages or messages[-1]["role"] != "assistant"
                     )
                     for s in implicit_stops:
                         if s not in stop_strings:
@@ -743,6 +775,7 @@ def _make_handler_class(engine: xLSTMAPIEngine, cors_origin: str):
                 repetition_penalty=repetition_penalty,
                 presence_penalty=presence_penalty,
                 frequency_penalty=frequency_penalty,
+                strip_leading_space=strip_leading_space,
             )
 
             if not stream:

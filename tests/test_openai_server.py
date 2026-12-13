@@ -104,6 +104,35 @@ def test_plain_transcript_stops_on_either_turn_label(role_mapping, expected_stop
     assert stops == expected_stops
 
 
+def test_plain_transcript_normalizes_leading_spaces_across_turns():
+    """Plain transcript formatting never snowballs leading spaces across multi-turn history."""
+    prompt, _ = _format_plain_transcript(
+        [
+            {"role": "system", "content": "System rules"},
+            {"role": "user", "content": "  Hi there"},
+            {"role": "assistant", "content": "   Hello there!"},
+            {"role": "user", "content": "Show code"},
+            {"role": "assistant", "content": "\n```kotlin\nfun f() = 1\n```"},
+            {"role": "user", "content": "Next"},
+        ]
+    )
+    assert prompt == (
+        "System rules\n"
+        "User: Hi there\n"
+        "Assistant: Hello there!\n"
+        "User: Show code\n"
+        "Assistant:\n```kotlin\nfun f() = 1\n```\n"
+        "User: Next\n"
+        "Assistant:"
+    )
+
+    # Empty assistant history produces "Assistant:" with no trailing space
+    prompt_empty, _ = _format_plain_transcript(
+        [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "   "}, {"role": "user", "content": "Again"}]
+    )
+    assert "\nAssistant:\nUser: Again\nAssistant:" in prompt_empty
+
+
 def _start_test_server(cfg: ServerConfig):
     server = xLSTMOpenAIServer.from_config(cfg)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -396,7 +425,29 @@ def test_openai_server_live_xlstm_7b_completions_and_chat_sse():
                             finish = ch["finish_reason"]
             reply = "".join(pieces)
             assert "Paris" in reply
+            assert not reply.startswith(" "), f"Plain-transcript chat reply should not have leading space: {reply!r}"
             assert finish in ("stop", "length")
+
+            # 3. Multi-turn plain-transcript chat preserves prefix cache and does not snowball leading spaces
+            r2 = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "xlstm_7b_model",
+                    "messages": [
+                        {"role": "user", "content": "What is the capital of France?"},
+                        {"role": "assistant", "content": reply},
+                        {"role": "user", "content": "And what is the capital of Japan?"},
+                    ],
+                    "max_tokens": 24,
+                    "temperature": 0.0,
+                },
+            )
+            assert r2.status_code == 200
+            d2 = r2.json()
+            reply2 = d2["choices"][0]["message"]["content"]
+            assert "Tokyo" in reply2
+            assert not reply2.startswith(" "), f"Turn 2 reply snowballed leading space: {reply2!r}"
+            assert d2["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
     finally:
         server.close()
         thread.join(timeout=5.0)
