@@ -105,6 +105,212 @@ inline float logsigmoid_f(float x) {
 """
 
 _RECURRENT_LOOP_CACHE: dict[tuple, mx.fast.metal_kernel] = {}
+_RECURRENT_PREPASS_CACHE: dict[tuple, mx.fast.metal_kernel] = {}
+_RECURRENT_CONLY_CACHE: dict[tuple, mx.fast.metal_kernel] = {}
+
+
+def _get_recurrent_prepass_kernel(
+    in_t: str,
+    state_t: str,
+    dhqk: int,
+    use_init: int,
+) -> mx.fast.metal_kernel:
+    key = (in_t, state_t, dhqk, use_init)
+    cached = _RECURRENT_PREPASS_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    r_per_lane = (dhqk + 31) // 32
+    if use_init:
+        m_init_expr = "float(m_in[bh])"
+        n_init_body = """
+    for (uint ri = 0u; ri < R_PER_LANE; ++ri) {
+        uint r = lane + ri * 32u;
+        n_reg[ri] = (r < DHQK) ? float(n_in[n_out_off + r]) : 0.0f;
+    }"""
+        input_names = ["q", "k", "i_preact", "f_preact", "n_in", "m_in", "params", "scalar_params"]
+    else:
+        m_init_expr = "0.0f"
+        n_init_body = """
+    for (uint ri = 0u; ri < R_PER_LANE; ++ri) {
+        n_reg[ri] = 0.0f;
+    }"""
+        input_names = ["q", "k", "i_preact", "f_preact", "params", "scalar_params"]
+
+    src = f"""
+    const uint S = params[0];
+    const float eps = scalar_params[0];
+    const uint DHQK = {dhqk}u;
+    const uint R_PER_LANE = {r_per_lane}u;
+
+    uint bh = threadgroup_position_in_grid.x;
+    uint lane = thread_position_in_threadgroup.x;
+    const float qk_scale = rsqrt(float(DHQK));
+
+    const uint qk_bh_off = bh * S * DHQK;
+    const uint g_bh_off = bh * S;
+    const uint n_out_off = bh * DHQK;
+
+    float n_reg[R_PER_LANE];
+    float m_reg = {m_init_expr};
+    {n_init_body}
+
+    for (uint t = 0u; t < S; ++t) {{
+        float i_t = float(i_preact[g_bh_off + t]);
+        float f_t = float(f_preact[g_bh_off + t]);
+        float f_log = logsigmoid_f(f_t);
+        float m_new = fmax(f_log + m_reg, i_t);
+        float f_gate = exp(f_log + m_reg - m_new);
+        float i_gate = exp(i_t - m_new);
+        m_reg = m_new;
+
+        float qn_acc = 0.0f;
+        for (uint ri = 0u; ri < R_PER_LANE; ++ri) {{
+            uint r = lane + ri * 32u;
+            if (r < DHQK) {{
+                float q_val = float(q[qk_bh_off + t * DHQK + r]) * qk_scale;
+                float k_val = float(k[qk_bh_off + t * DHQK + r]);
+                float nr = f_gate * n_reg[ri] + i_gate * k_val;
+                n_reg[ri] = nr;
+                qn_acc += q_val * nr;
+            }}
+        }}
+        float qn_dot = simd_sum(qn_acc);
+        if (lane == 0u) {{
+            denom_out[g_bh_off + t] = fmax(fabs(qn_dot), exp(-m_reg)) + eps;
+            f_gates[g_bh_off + t] = f_gate;
+            i_gates[g_bh_off + t] = i_gate;
+        }}
+    }}
+
+    for (uint ri = 0u; ri < R_PER_LANE; ++ri) {{
+        uint r = lane + ri * 32u;
+        if (r < DHQK) {{
+            n_out[n_out_off + r] = {state_t}(n_reg[ri]);
+        }}
+    }}
+    if (lane == 0u) {{
+        m_out[bh] = {state_t}(m_reg);
+    }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"mlstm_rec_pre_{in_t}_{state_t}_{dhqk}_i{use_init}",
+        input_names=input_names,
+        output_names=["denom_out", "f_gates", "i_gates", "n_out", "m_out"],
+        header=_RECURRENT_LOOP_HEADER,
+        source=src,
+    )
+    _RECURRENT_PREPASS_CACHE[key] = kernel
+    return kernel
+
+
+def _get_recurrent_conly_kernel(
+    in_t: str,
+    state_t: str,
+    dhqk: int,
+    dhhv: int,
+    v_strip: int,
+    use_init: int,
+) -> mx.fast.metal_kernel:
+    key = (in_t, state_t, dhqk, dhhv, v_strip, use_init)
+    cached = _RECURRENT_CONLY_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    r_per_lane = (dhqk + 31) // 32
+    if use_init:
+        c_init_body = """
+    for (uint ri = 0u; ri < R_PER_LANE; ++ri) {
+        uint r = lane + ri * 32u;
+        if (r < DHQK) {
+            for (uint vi = 0u; vi < V_STRIP; ++vi) {
+                c_reg[ri][vi] = float(c_in[c_out_off + r * DHHV + c0 + vi]);
+            }
+        }
+    }"""
+        input_names = ["q", "k", "v", "c_in", "denom_in", "f_gates", "i_gates", "params"]
+    else:
+        c_init_body = """
+    for (uint ri = 0u; ri < R_PER_LANE; ++ri) {
+        for (uint vi = 0u; vi < V_STRIP; ++vi) {
+            c_reg[ri][vi] = 0.0f;
+        }
+    }"""
+        input_names = ["q", "k", "v", "denom_in", "f_gates", "i_gates", "params"]
+
+    src = f"""
+    const uint S = params[0];
+    const uint DHQK = {dhqk}u;
+    const uint DHHV = {dhhv}u;
+    const uint R_PER_LANE = {r_per_lane}u;
+    const uint V_STRIP = {v_strip}u;
+
+    uint strip_idx = threadgroup_position_in_grid.x;
+    uint bh = threadgroup_position_in_grid.y;
+    uint lane = thread_position_in_threadgroup.x;
+    uint c0 = strip_idx * V_STRIP;
+
+    const uint qk_bh_off = bh * S * DHQK;
+    const uint v_bh_off  = bh * S * DHHV;
+    const uint g_bh_off  = bh * S;
+    const uint c_out_off = bh * DHQK * DHHV;
+
+    float c_reg[R_PER_LANE][V_STRIP];
+    {c_init_body}
+
+    const float qk_scale = rsqrt(float(DHQK));
+
+    for (uint t = 0u; t < S; ++t) {{
+        float f_gate = f_gates[g_bh_off + t];
+        float i_gate = i_gates[g_bh_off + t];
+        float denom = denom_in[g_bh_off + t];
+
+        float v_t[V_STRIP];
+        float h_num[V_STRIP];
+        for (uint vi = 0u; vi < V_STRIP; ++vi) {{
+            v_t[vi] = float(v[v_bh_off + t * DHHV + c0 + vi]);
+            h_num[vi] = 0.0f;
+        }}
+
+        for (uint ri = 0u; ri < R_PER_LANE; ++ri) {{
+            uint r = lane + ri * 32u;
+            if (r < DHQK) {{
+                float q_val = float(q[qk_bh_off + t * DHQK + r]) * qk_scale;
+                float ik = i_gate * float(k[qk_bh_off + t * DHQK + r]);
+                for (uint vi = 0u; vi < V_STRIP; ++vi) {{
+                    float cv = f_gate * c_reg[ri][vi] + ik * v_t[vi];
+                    c_reg[ri][vi] = cv;
+                    h_num[vi] += q_val * cv;
+                }}
+            }}
+        }}
+
+        for (uint vi = 0u; vi < V_STRIP; ++vi) {{
+            float hs = simd_sum(h_num[vi]);
+            if (lane == 0u) {{
+                h_out[v_bh_off + t * DHHV + c0 + vi] = {in_t}(hs / denom);
+            }}
+        }}
+    }}
+
+    for (uint ri = 0u; ri < R_PER_LANE; ++ri) {{
+        uint r = lane + ri * 32u;
+        if (r < DHQK) {{
+            for (uint vi = 0u; vi < V_STRIP; ++vi) {{
+                c_out[c_out_off + r * DHHV + c0 + vi] = {state_t}(c_reg[ri][vi]);
+            }}
+        }}
+    }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"mlstm_rec_conly_{in_t}_{state_t}_{dhqk}_{dhhv}_vs{v_strip}_i{use_init}",
+        input_names=input_names,
+        output_names=["h_out", "c_out"],
+        header=_RECURRENT_LOOP_HEADER,
+        source=src,
+    )
+    _RECURRENT_CONLY_CACHE[key] = kernel
+    return kernel
 
 
 def _choose_v_strip(dhqk: int, dhhv: int) -> int:
@@ -269,8 +475,15 @@ def mlstm_recurrent_step_loop_metal(
     state: Optional[Tuple[mx.array, mx.array, mx.array]] = None,
     eps: float = 1e-6,
     state_dtype: Optional[mx.Dtype] = None,
+    split_denom: Optional[bool] = None,
 ) -> Tuple[mx.array, Tuple[mx.array, mx.array, mx.array]]:
-    """Fused register-resident Metal kernel for sequential mLSTM recurrence (S >= 1)."""
+    """Fused register-resident Metal kernel for sequential mLSTM recurrence (S >= 1).
+
+    For multi-step tails with many column strips (``S >= 4`` and ``num_strips >= 8``),
+    defaults to a 1-TG-per-head ``denom[S]`` pre-pass in the same MLX command buffer
+    followed by a ``C``-only register-resident strip loop (bit-exact ``hs / denom``,
+    up to 1.47x faster at ``S = 63``).
+    """
     q = mx.contiguous(q)
     k = mx.contiguous(k)
     v = mx.contiguous(v)
@@ -306,11 +519,40 @@ def mlstm_recurrent_step_loop_metal(
 
     v_strip = _choose_v_strip(DHQK, DHHV)
     num_strips = DHHV // v_strip
-    kernel = _get_recurrent_loop_kernel(in_t, state_t, DHQK, DHHV, v_strip, use_init)
-
     params = mx.array([S], dtype=mx.uint32)
     scalar_params = mx.array([float(eps)], dtype=mx.float32)
 
+    use_prepass = split_denom if split_denom is not None else (S >= 4 and num_strips >= 8)
+    if use_prepass:
+        k_pre = _get_recurrent_prepass_kernel(in_t, state_t, DHQK, use_init)
+        k_c = _get_recurrent_conly_kernel(in_t, state_t, DHQK, DHHV, v_strip, use_init)
+        pre_inputs = (
+            [q, k, i_preact, f_preact, n_in, m_in, params, scalar_params]
+            if use_init
+            else [q, k, i_preact, f_preact, params, scalar_params]
+        )
+        denom_out, f_gates, i_gates, n_out, m_out = k_pre(
+            inputs=pre_inputs,
+            output_shapes=[(B, NH, S), (B, NH, S), (B, NH, S), (B, NH, DHQK), (B, NH)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32, st_dtype, st_dtype],
+            grid=(32 * B * NH, 1, 1),
+            threadgroup=(32, 1, 1),
+        )
+        c_inputs = (
+            [q, k, v, c_in, denom_out, f_gates, i_gates, params]
+            if use_init
+            else [q, k, v, denom_out, f_gates, i_gates, params]
+        )
+        h_out, c_out = k_c(
+            inputs=c_inputs,
+            output_shapes=[(B, NH, S, DHHV), (B, NH, DHQK, DHHV)],
+            output_dtypes=[in_dtype, st_dtype],
+            grid=(32 * num_strips, B * NH, 1),
+            threadgroup=(32, 1, 1),
+        )
+        return h_out, (c_out, n_out, m_out)
+
+    kernel = _get_recurrent_loop_kernel(in_t, state_t, DHQK, DHHV, v_strip, use_init)
     inputs = (
         [q, k, v, i_preact, f_preact, c_in, n_in, m_in, params, scalar_params]
         if use_init

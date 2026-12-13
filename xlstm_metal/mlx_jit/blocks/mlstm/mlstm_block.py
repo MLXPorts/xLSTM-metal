@@ -77,6 +77,11 @@ from xlstm_metal.mlx_jit.blocks.rms_norm import RMSNormCell
 from xlstm_metal.mlx_jit.utils import resolve_dtype
 
 
+@mx.compile
+def _fused_swiglu(gate_preact: mx.array, up: mx.array) -> mx.array:
+    return nn.silu(gate_preact) * up
+
+
 class mLSTMBlock(nn.Module):
     """High-level mLSTM + FFN block (matrix memory + SwiGLU) with residuals.
 
@@ -282,10 +287,8 @@ class mLSTMBlock(nn.Module):
         # Fused residual add + FFN pre-norm: x = residual + mlstm_out; x_normed = norm_ffn(x)
         x_normed, residual = self.norm_ffn.forward_with_residual(residual, mlstm_out)
 
-        # SwiGLU FFN: swish(proj_up_gate(x)) * proj_up(x)
-        gate = nn.silu(self.ffn_proj_up_gate(x_normed))
-        up = self.ffn_proj_up(x_normed)
-        hidden = gate * up
+        # Fused SwiGLU FFN elementwise: silu(proj_up_gate(x)) * proj_up(x)
+        hidden = _fused_swiglu(self.ffn_proj_up_gate(x_normed), self.ffn_proj_up(x_normed))
 
         # Down projection
         ffn_out = self.ffn_proj_down(hidden)

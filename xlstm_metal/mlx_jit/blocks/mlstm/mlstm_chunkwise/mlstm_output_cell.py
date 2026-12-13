@@ -82,6 +82,11 @@ import mlx.nn as nn
 from xlstm_metal.mlx_jit.blocks.rms_norm import MultiHeadRMSNormCell
 
 
+@mx.compile
+def _fused_ogate_mul(ogate_preact: mx.array, h_norm: mx.array) -> mx.array:
+    return mx.multiply(h_norm, mx.sigmoid(ogate_preact))
+
+
 class mLSTMOutputCell(nn.Module):
     """Output post-processing stage for mLSTM (no recurrence, just transformation).
 
@@ -163,11 +168,8 @@ class mLSTMOutputCell(nn.Module):
         # in one fused Metal kernel (no transpose copy and no separate weight multiply).
         h_norm = self.norm(h, head_major=True)
 
-        # Output gate (from original input, flattened to match h_norm)
-        o_gate = mx.sigmoid(self.ogate_proj(x_orig))  # [B, S, NH*DH_v]
-
-        # Gate the normalized hidden states
-        h_gated = mx.multiply(h_norm, o_gate)
+        # Fused output gating: h_norm * sigmoid(ogate_proj(x_orig))
+        h_gated = _fused_ogate_mul(self.ogate_proj(x_orig), h_norm)
 
         # Final output projection
         output = self.out_proj(h_gated)  # [B, S, input_size]
