@@ -68,32 +68,7 @@ from xlstm_metal.mlx_jit.utils.dtype_utils import as_dtype
 
 _HEADER = """#include <metal_stdlib>\nusing namespace metal;\n"""
 
-_RMS_TEMPLATE = r"""
-    using scalar_t = @SCALAR@;
-    using accum_t = @ACCUM@;
-
-    uint tg_size = params[2];
-    uint row = threadgroup_position_in_grid.x;
-    uint tid = thread_position_in_threadgroup.x;
-    uint simd_lane = tid & 31u;
-    uint simd_id = tid >> 5u;
-    uint num_sg = tg_size >> 5u;
-
-    uint rows = params[0];
-    uint cols = params[1];
-
-    if (row >= rows) {
-        return;
-    }
-
-    uint base_idx = row * cols;
-
-    accum_t local_sum = accum_t(0.0);
-    for (uint idx = tid; idx < cols; idx += tg_size) {
-        accum_t val = accum_t(inp[base_idx + idx]);
-        local_sum += val * val;
-    }
-
+_RMS_REDUCE_TAIL = r"""
     // Lockstep SIMD-group reduction (no threadgroup memory or barrier needed when num_sg == 1)
     float sg_sum = simd_sum(float(local_sum));
     float total_sum = sg_sum;
@@ -118,13 +93,268 @@ _RMS_TEMPLATE = r"""
     accum_t mean = accum_t(total_sum) / accum_t(cols);
     accum_t eps = accum_t(eps_param[0]);
     accum_t rms_inv = accum_t(rsqrt(float(mean + eps)));
+"""
 
+_RMS_SCALAR_TEMPLATE = (
+    r"""
+    using scalar_t = @SCALAR@;
+    using accum_t = @ACCUM@;
+
+    uint tg_size = params[2];
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint rows = params[0];
+    uint cols = params[1];
+    if (row >= rows) {
+        return;
+    }
+
+    uint base_idx = row * cols;
+
+    accum_t local_sum = accum_t(0.0);
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        accum_t val = accum_t(inp[base_idx + idx]);
+        local_sum += val * val;
+    }
+"""
+    + _RMS_REDUCE_TAIL
+    + r"""
     for (uint idx = tid; idx < cols; idx += tg_size) {
         accum_t val = accum_t(inp[base_idx + idx]) * rms_inv;
         val = val * accum_t(weight[idx]);
         out[base_idx + idx] = scalar_t(val);
     }
 """
+)
+
+_RMS_VEC4_TEMPLATE = (
+    r"""
+    using scalar_t = @SCALAR@;
+    using vec4_t = @VEC4@;
+    using accum_t = @ACCUM@;
+
+    uint tg_size = params[2];
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint rows = params[0];
+    uint cols = params[1];
+    if (row >= rows) {
+        return;
+    }
+
+    uint cols4 = cols >> 2;
+    device const vec4_t* inp4 = (device const vec4_t*)(inp + row * cols);
+    device const vec4_t* w4 = (device const vec4_t*)weight;
+    device vec4_t* out4 = (device vec4_t*)(out + row * cols);
+
+    float local_sum = 0.0f;
+    for (uint idx = tid; idx < cols4; idx += tg_size) {
+        float4 v = float4(inp4[idx]);
+        local_sum += dot(v, v);
+    }
+"""
+    + _RMS_REDUCE_TAIL
+    + r"""
+    float inv_f = float(rms_inv);
+    for (uint idx = tid; idx < cols4; idx += tg_size) {
+        float4 v = float4(inp4[idx]) * inv_f * float4(w4[idx]);
+        out4[idx] = vec4_t(v);
+    }
+"""
+)
+
+_RMS_RESIDUAL_SCALAR_TEMPLATE = (
+    r"""
+    using scalar_t = @SCALAR@;
+    using accum_t = @ACCUM@;
+
+    uint tg_size = params[2];
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint rows = params[0];
+    uint cols = params[1];
+    if (row >= rows) {
+        return;
+    }
+
+    uint base_idx = row * cols;
+
+    accum_t local_sum = accum_t(0.0);
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        accum_t s = accum_t(inp[base_idx + idx]) + accum_t(res[base_idx + idx]);
+        res_out[base_idx + idx] = scalar_t(s);
+        local_sum += s * s;
+    }
+"""
+    + _RMS_REDUCE_TAIL
+    + r"""
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        accum_t val = accum_t(res_out[base_idx + idx]) * rms_inv;
+        val = val * accum_t(weight[idx]);
+        out[base_idx + idx] = scalar_t(val);
+    }
+"""
+)
+
+_RMS_RESIDUAL_VEC4_TEMPLATE = (
+    r"""
+    using scalar_t = @SCALAR@;
+    using vec4_t = @VEC4@;
+    using accum_t = @ACCUM@;
+
+    uint tg_size = params[2];
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint rows = params[0];
+    uint cols = params[1];
+    if (row >= rows) {
+        return;
+    }
+
+    uint cols4 = cols >> 2;
+    device const vec4_t* inp4 = (device const vec4_t*)(inp + row * cols);
+    device const vec4_t* res4 = (device const vec4_t*)(res + row * cols);
+    device const vec4_t* w4 = (device const vec4_t*)weight;
+    device vec4_t* res_out4 = (device vec4_t*)(res_out + row * cols);
+    device vec4_t* out4 = (device vec4_t*)(out + row * cols);
+
+    float local_sum = 0.0f;
+    for (uint idx = tid; idx < cols4; idx += tg_size) {
+        float4 s = float4(inp4[idx]) + float4(res4[idx]);
+        res_out4[idx] = vec4_t(s);
+        local_sum += dot(s, s);
+    }
+"""
+    + _RMS_REDUCE_TAIL
+    + r"""
+    float inv_f = float(rms_inv);
+    for (uint idx = tid; idx < cols4; idx += tg_size) {
+        float4 v = float4(res_out4[idx]) * inv_f * float4(w4[idx]);
+        out4[idx] = vec4_t(v);
+    }
+"""
+)
+
+_MULTIHEAD_RMS_VEC4_TEMPLATE = (
+    r"""
+    using scalar_t = @SCALAR@;
+    using vec4_t = @VEC4@;
+    using accum_t = @ACCUM@;
+
+    uint B = params[0];
+    uint S = params[1];
+    uint NH = params[2];
+    uint cols = params[3];
+    uint tg_size = params[4];
+
+    uint tg_idx = threadgroup_position_in_grid.x;
+    uint total_heads = B * S * NH;
+    if (tg_idx >= total_heads) {
+        return;
+    }
+
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint nh = tg_idx % NH;
+    uint bs = tg_idx / NH;
+    uint b = bs / S;
+    uint s = bs % S;
+
+    uint in_base = (@HEAD_MAJOR@)
+        ? (((b * NH + nh) * S + s) * cols)
+        : ((bs * NH + nh) * cols);
+    uint out_base = (bs * NH + nh) * cols;
+    uint w_base = nh * cols;
+
+    uint cols4 = cols >> 2;
+    device const vec4_t* inp4 = (device const vec4_t*)(inp + in_base);
+    device vec4_t* out4 = (device vec4_t*)(out + out_base);
+    @W_PTR@
+
+    float local_sum = 0.0f;
+    for (uint idx = tid; idx < cols4; idx += tg_size) {
+        float4 v = float4(inp4[idx]);
+        local_sum += dot(v, v);
+    }
+"""
+    + _RMS_REDUCE_TAIL
+    + r"""
+    float inv_f = float(rms_inv);
+    for (uint idx = tid; idx < cols4; idx += tg_size) {
+        float4 v = float4(inp4[idx]) * inv_f;
+        @W_MUL@
+        out4[idx] = vec4_t(v);
+    }
+"""
+)
+
+_MULTIHEAD_RMS_SCALAR_TEMPLATE = (
+    r"""
+    using scalar_t = @SCALAR@;
+    using accum_t = @ACCUM@;
+
+    uint B = params[0];
+    uint S = params[1];
+    uint NH = params[2];
+    uint cols = params[3];
+    uint tg_size = params[4];
+
+    uint tg_idx = threadgroup_position_in_grid.x;
+    uint total_heads = B * S * NH;
+    if (tg_idx >= total_heads) {
+        return;
+    }
+
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg = tg_size >> 5u;
+
+    uint nh = tg_idx % NH;
+    uint bs = tg_idx / NH;
+    uint b = bs / S;
+    uint s = bs % S;
+
+    uint in_base = (@HEAD_MAJOR@)
+        ? (((b * NH + nh) * S + s) * cols)
+        : ((bs * NH + nh) * cols);
+    uint out_base = (bs * NH + nh) * cols;
+    uint w_base = nh * cols;
+
+    accum_t local_sum = accum_t(0.0);
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        accum_t val = accum_t(inp[in_base + idx]);
+        local_sum += val * val;
+    }
+"""
+    + _RMS_REDUCE_TAIL
+    + r"""
+    for (uint idx = tid; idx < cols; idx += tg_size) {
+        accum_t val = accum_t(inp[in_base + idx]) * rms_inv;
+        @W_MUL_SCALAR@
+        out[out_base + idx] = scalar_t(val);
+    }
+"""
+)
 
 
 class RMSNormMetalKernel(nn.Module):
@@ -155,31 +385,42 @@ class RMSNormMetalKernel(nn.Module):
     """
     def __init__(self) -> None:
         super().__init__()
-        # cache keyed by (dtype, force_float32)
-        self._kernels: dict[tuple[mx.Dtype, bool], Optional[mx.fast.metal_kernel]] = {}
+        # cache keyed by (variant, dtype, force_float32, vec4, ...)
+        self._kernels: dict[tuple, Optional[mx.fast.metal_kernel]] = {}
 
-    def build(self, dtype: mx.Dtype, force_float32: bool):
-        key = (dtype, force_float32)
+    @staticmethod
+    def _dtype_meta(dtype: mx.Dtype) -> tuple[str, Optional[str], str]:
+        if dtype == mx.float32:
+            return "float", "float4", "fp32"
+        if dtype == mx.bfloat16:
+            return "bfloat", None, "bf16"
+        if dtype == mx.float16:
+            return "half", "half4", "fp16"
+        raise TypeError(f"RMSNorm kernel only supports float32/float16/bfloat16, got {dtype}")
+
+    @staticmethod
+    def _select_tg(cols: int, vec4: bool) -> int:
+        work = (cols >> 2) if vec4 else cols
+        tg = 32 if work <= 32 else min(256, ((work + 31) // 32) * 32)
+        if tg < 32 or tg > 256 or (tg & 31) != 0:
+            raise ValueError(f"RMSNorm threadgroup size must be 32..256 (multiple of 32), got {tg}")
+        return tg
+
+    def build(self, dtype: mx.Dtype, force_float32: bool, vec4: bool = False):
+        scalar, vec4_t, dtype_tag = self._dtype_meta(dtype)
+        use_vec4 = vec4 and (vec4_t is not None)
+        key = ("rms", dtype, force_float32, use_vec4)
         if key in self._kernels and self._kernels[key] is not None:
             return self._kernels[key]
 
-        if dtype == mx.float32:
-            scalar = "float"
-            dtype_tag = "fp32"
-        elif dtype == mx.bfloat16:
-            scalar = "bfloat"
-            dtype_tag = "bf16"
-        elif dtype == mx.float16:
-            scalar = "half"
-            dtype_tag = "fp16"
-        else:
-            raise TypeError(f"RMSNorm kernel only supports float32/float16/bfloat16, got {dtype}")
-
         accum = "float" if force_float32 else scalar
-        source = _RMS_TEMPLATE.replace("@SCALAR@", scalar).replace("@ACCUM@", accum)
+        tmpl = _RMS_VEC4_TEMPLATE if use_vec4 else _RMS_SCALAR_TEMPLATE
+        source = tmpl.replace("@SCALAR@", scalar).replace("@ACCUM@", accum)
+        if use_vec4:
+            source = source.replace("@VEC4@", vec4_t)
 
         kernel = mx.fast.metal_kernel(
-            name=f"rms_norm_{dtype_tag}_{int(force_float32)}",
+            name=f"rms_norm_{dtype_tag}_{int(force_float32)}_v{int(use_vec4)}",
             input_names=["inp", "weight", "eps_param", "params"],
             output_names=["out"],
             header=_HEADER,
@@ -188,8 +429,75 @@ class RMSNormMetalKernel(nn.Module):
         self._kernels[key] = kernel
         return kernel
 
+    def build_with_residual(self, dtype: mx.Dtype, force_float32: bool, vec4: bool = False):
+        scalar, vec4_t, dtype_tag = self._dtype_meta(dtype)
+        use_vec4 = vec4 and (vec4_t is not None)
+        key = ("rms_res", dtype, force_float32, use_vec4)
+        if key in self._kernels and self._kernels[key] is not None:
+            return self._kernels[key]
+
+        accum = "float" if force_float32 else scalar
+        tmpl = _RMS_RESIDUAL_VEC4_TEMPLATE if use_vec4 else _RMS_RESIDUAL_SCALAR_TEMPLATE
+        source = tmpl.replace("@SCALAR@", scalar).replace("@ACCUM@", accum)
+        if use_vec4:
+            source = source.replace("@VEC4@", vec4_t)
+
+        kernel = mx.fast.metal_kernel(
+            name=f"rms_norm_res_{dtype_tag}_{int(force_float32)}_v{int(use_vec4)}",
+            input_names=["inp", "res", "weight", "eps_param", "params"],
+            output_names=["out", "res_out"],
+            header=_HEADER,
+            source=source,
+        )
+        self._kernels[key] = kernel
+        return kernel
+
+    def build_multihead(
+        self,
+        dtype: mx.Dtype,
+        force_float32: bool,
+        vec4: bool,
+        head_major: bool,
+        use_weight: bool,
+    ):
+        scalar, vec4_t, dtype_tag = self._dtype_meta(dtype)
+        use_vec4 = vec4 and (vec4_t is not None)
+        key = ("mh_rms", dtype, force_float32, use_vec4, head_major, use_weight)
+        if key in self._kernels and self._kernels[key] is not None:
+            return self._kernels[key]
+
+        accum = "float" if force_float32 else scalar
+        tmpl = _MULTIHEAD_RMS_VEC4_TEMPLATE if use_vec4 else _MULTIHEAD_RMS_SCALAR_TEMPLATE
+        source = (
+            tmpl.replace("@SCALAR@", scalar)
+            .replace("@ACCUM@", accum)
+            .replace("@HEAD_MAJOR@", "1" if head_major else "0")
+        )
+        if use_vec4:
+            source = (
+                source.replace("@VEC4@", vec4_t)
+                .replace("@W_PTR@", "device const vec4_t* w4 = (device const vec4_t*)(weight + w_base);" if use_weight else "")
+                .replace("@W_MUL@", "v *= float4(w4[idx]);" if use_weight else "")
+            )
+        else:
+            source = source.replace(
+                "@W_MUL_SCALAR@",
+                "val = val * accum_t(weight[w_base + idx]);" if use_weight else "",
+            )
+
+        input_names = ["inp", "weight", "eps_param", "params"] if use_weight else ["inp", "eps_param", "params"]
+        kernel = mx.fast.metal_kernel(
+            name=f"mh_rms_{dtype_tag}_{int(force_float32)}_v{int(use_vec4)}_hm{int(head_major)}_w{int(use_weight)}",
+            input_names=input_names,
+            output_names=["out"],
+            header=_HEADER,
+            source=source,
+        )
+        self._kernels[key] = kernel
+        return kernel
+
     def __call__(self, dtype: mx.Dtype, force_float32: bool):
-        return self.build(dtype, force_float32)
+        return self.build(dtype, force_float32, vec4=False)
 
     def apply(
             self,
@@ -199,13 +507,10 @@ class RMSNormMetalKernel(nn.Module):
             force_float32: bool,
     ) -> mx.array:
         rows, cols = inputs_2d.shape
-        # Always size threadgroup as a multiple of 32 (1..8 SIMD groups) for lockstep simd_sum.
-        if cols <= 32:
-            tg = 32
-        else:
-            tg = min(256, ((cols + 31) // 32) * 32)
+        use_vec4 = (cols % 4 == 0) and (inputs_2d.dtype in (mx.float32, mx.float16))
+        tg = self._select_tg(cols, use_vec4)
         params = mx.array([rows, cols, tg], dtype=mx.uint32)
-        kernel = self(inputs_2d.dtype, force_float32)
+        kernel = self.build(inputs_2d.dtype, force_float32, vec4=use_vec4)
         threadgroup = (tg, 1, 1)
         grid = (rows * tg, 1, 1)
         (out,) = kernel(
@@ -214,6 +519,59 @@ class RMSNormMetalKernel(nn.Module):
             output_dtypes=[inputs_2d.dtype],
             grid=grid,
             threadgroup=threadgroup,
+        )
+        return out
+
+    def apply_with_residual(
+            self,
+            inputs_2d: mx.array,
+            residual_2d: mx.array,
+            weight: mx.array,
+            eps: mx.array,
+            force_float32: bool,
+    ) -> tuple[mx.array, mx.array]:
+        rows, cols = inputs_2d.shape
+        use_vec4 = (cols % 4 == 0) and (inputs_2d.dtype in (mx.float32, mx.float16))
+        tg = self._select_tg(cols, use_vec4)
+        params = mx.array([rows, cols, tg], dtype=mx.uint32)
+        kernel = self.build_with_residual(inputs_2d.dtype, force_float32, vec4=use_vec4)
+        threadgroup = (tg, 1, 1)
+        grid = (rows * tg, 1, 1)
+        out, res_out = kernel(
+            inputs=[inputs_2d, residual_2d, weight, eps, params],
+            output_shapes=[inputs_2d.shape, inputs_2d.shape],
+            output_dtypes=[inputs_2d.dtype, inputs_2d.dtype],
+            grid=grid,
+            threadgroup=threadgroup,
+        )
+        return out, res_out
+
+    def apply_multihead(
+            self,
+            x_4d: mx.array,
+            weight: Optional[mx.array],
+            eps: mx.array,
+            force_float32: bool,
+            head_major: bool = False,
+    ) -> mx.array:
+        if head_major:
+            B, NH, S, DH = x_4d.shape
+        else:
+            B, S, NH, DH = x_4d.shape
+        use_vec4 = (DH % 4 == 0) and (x_4d.dtype in (mx.float32, mx.float16))
+        use_weight = weight is not None
+        tg = self._select_tg(DH, use_vec4)
+        params = mx.array([B, S, NH, DH, tg], dtype=mx.uint32)
+        kernel = self.build_multihead(
+            x_4d.dtype, force_float32, vec4=use_vec4, head_major=head_major, use_weight=use_weight
+        )
+        inputs = [x_4d, weight, eps, params] if use_weight else [x_4d, eps, params]
+        (out,) = kernel(
+            inputs=inputs,
+            output_shapes=[(B, S, NH * DH)],
+            output_dtypes=[x_4d.dtype],
+            grid=(B * S * NH * tg, 1, 1),
+            threadgroup=(tg, 1, 1),
         )
         return out
 
@@ -291,17 +649,16 @@ class RMSNormCell(nn.Module):
         """
         orig_shape = x.shape
         last_dim = orig_shape[-1]
-        target_dtype = mx.float32 if self.force_float32 else x.dtype
-        x_arr = mx.contiguous(as_dtype(x, target_dtype))
+        x_arr = mx.contiguous(x)
         rows = int(x_arr.size // last_dim)
         x_2d = x_arr.reshape(rows, last_dim)
         if self.use_weight:
             weight = as_dtype(self.weight, x_arr.dtype)
         else:
             weight = mx.ones((last_dim,), dtype=x_arr.dtype)
-        eps = as_dtype(self._eps, x_arr.dtype)
+        eps = as_dtype(self._eps, mx.float32)
         out_2d = self.kernel.apply(x_2d, weight, eps, force_float32=self.force_float32)
-        out = as_dtype(out_2d.reshape(orig_shape), x.dtype)
+        out = out_2d.reshape(orig_shape)
 
         if self.debug_compare:
             if mx.any(mx.isnan(out)).item():
@@ -312,6 +669,25 @@ class RMSNormCell(nn.Module):
             self._compare_with_torch(x, out)
 
         return out
+
+    def forward_with_residual(self, x: mx.array, residual: mx.array) -> tuple[mx.array, mx.array]:
+        """Fused residual add + RMSNorm: returns (RMSNorm(x + residual), x + residual)."""
+        orig_shape = x.shape
+        last_dim = orig_shape[-1]
+        x_arr = mx.contiguous(x)
+        r_arr = mx.contiguous(as_dtype(residual, x_arr.dtype))
+        rows = int(x_arr.size // last_dim)
+        x_2d = x_arr.reshape(rows, last_dim)
+        r_2d = r_arr.reshape(rows, last_dim)
+        if self.use_weight:
+            weight = as_dtype(self.weight, x_arr.dtype)
+        else:
+            weight = mx.ones((last_dim,), dtype=x_arr.dtype)
+        eps = as_dtype(self._eps, mx.float32)
+        out_2d, res_2d = self.kernel.apply_with_residual(
+            x_2d, r_2d, weight, eps, force_float32=self.force_float32
+        )
+        return out_2d.reshape(orig_shape), res_2d.reshape(orig_shape)
 
     def _compare_with_torch(self, x: mx.array, out: mx.array) -> None:
         try:
@@ -404,16 +780,23 @@ class MultiHeadRMSNormCell(nn.Module):
         for dtype in dtypes:
             self.build(dtype)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        B, S, NH, DH = x.shape
+    def __call__(self, x: mx.array, head_major: bool = False) -> mx.array:
+        if head_major:
+            B, NH, S, DH = x.shape
+        else:
+            B, S, NH, DH = x.shape
         if NH != self.num_heads or DH != self.head_dim:
             raise ValueError("MultiHeadRMSNormCell received mismatched dimensions")
-        y = self.inner(x)
-        y_flat = y.reshape(B, S, -1)
-        if self.use_weight:
-            w = as_dtype(self.weight, y_flat.dtype)
-            y_flat = mx.multiply(w, y_flat)
-        return y_flat
+        x_arr = mx.contiguous(x)
+        w = as_dtype(self.weight, x_arr.dtype) if self.use_weight else None
+        eps = as_dtype(self.inner._eps, mx.float32)
+        return self.inner.kernel.apply_multihead(
+            x_arr,
+            w,
+            eps,
+            force_float32=self.inner.force_float32,
+            head_major=head_major,
+        )
 
 
 __all__ = [

@@ -159,13 +159,9 @@ class mLSTMOutputCell(nn.Module):
         output : mx.array [B, S, D]
             Final output ready for residual addition at block level.
         """
-        B, NH, S, DH_v = h.shape
-
-        # Transpose back: [B, NH, S, DH_v] -> [B, S, NH, DH_v]
-        h = h.transpose(0, 2, 1, 3)
-
-        # Normalize (returns flattened [B, S, NH*DH_v])
-        h_norm = self.norm(h)
+        # Normalize directly from head-major [B, NH, S, DH_v] -> flattened [B, S, NH*DH_v]
+        # in one fused Metal kernel (no transpose copy and no separate weight multiply).
+        h_norm = self.norm(h, head_major=True)
 
         # Output gate (from original input, flattened to match h_norm)
         o_gate = mx.sigmoid(self.ogate_proj(x_orig))  # [B, S, NH*DH_v]

@@ -270,7 +270,6 @@ class mLSTMBlock(nn.Module):
             Updated recurrent state from mLSTM kernel cell.
         """
         # === mLSTM Branch ===
-        # Residual connection
         residual = x
 
         # Pre-norm
@@ -279,15 +278,9 @@ class mLSTMBlock(nn.Module):
         # mLSTM cell (handles sequence processing internally)
         mlstm_out, new_state = self.mlstm_cell(x_normed, state)
 
-        # Residual
-        x = residual + mlstm_out
-
         # === FFN Branch ===
-        # Residual connection
-        residual = x
-
-        # Pre-norm
-        x_normed = self.norm_ffn(x)
+        # Fused residual add + FFN pre-norm: x = residual + mlstm_out; x_normed = norm_ffn(x)
+        x_normed, residual = self.norm_ffn.forward_with_residual(residual, mlstm_out)
 
         # SwiGLU FFN: swish(proj_up_gate(x)) * proj_up(x)
         gate = nn.silu(self.ffn_proj_up_gate(x_normed))

@@ -423,6 +423,7 @@ def mlstm_chunkwise_recurrent_fw_C_simdgroup(
 
 def _get_parallel_kernel(
     T: str,
+    C_T: str,
     L: int,
     dhqk: int,
     dhhv: int,
@@ -430,7 +431,7 @@ def _get_parallel_kernel(
     kb: int,
     bn: int,
 ) -> mx.fast.metal_kernel:
-    key = (T, L, dhqk, dhhv, tm, kb, bn)
+    key = (T, C_T, L, dhqk, dhhv, tm, kb, bn)
     cached = _PAR_CACHE.get(key)
     if cached is not None:
         return cached
@@ -458,23 +459,44 @@ def _get_parallel_kernel(
         for rt in range(rts) for dt in range(dts_hv)
     ]
 
-    # Inter-chunk: o = Q @ C_k, then rescale by bbar_row{rt}
+    # Inter-chunk: o = Q @ C_k, then rescale by bbar_row{rt}.
+    # When C_T == float and T == half, widen Q in-register to float so we avoid
+    # both a phase-boundary cast copy and FP16 truncation of C_k.
+    inter_t = "float" if (T == "float" or C_T == "float") else T
     inter_mac = []
     for i in range(dts_qk):
         for dt in range(dts_hv):
-            inter_mac.append(
-                f"        simdgroup_{T}8x8 ct_{i}_{dt};\n"
-                f"        simdgroup_load(ct_{i}_{dt}, c_base + {i * 8}u * DHHV + col0 + {dt * 8}u, DHHV);"
-            )
+            if C_T == inter_t:
+                inter_mac.append(
+                    f"        simdgroup_{inter_t}8x8 ct_{i}_{dt};\n"
+                    f"        simdgroup_load(ct_{i}_{dt}, c_base + {i * 8}u * DHHV + col0 + {dt * 8}u, DHHV);"
+                )
+            else:
+                inter_mac.append(
+                    f"        simdgroup_{C_T}8x8 ct_raw_{i}_{dt};\n"
+                    f"        simdgroup_load(ct_raw_{i}_{dt}, c_base + {i * 8}u * DHHV + col0 + {dt * 8}u, DHHV);\n"
+                    f"        simdgroup_{inter_t}8x8 ct_{i}_{dt};\n"
+                    f"        ct_{i}_{dt}.thread_elements()[0] = {inter_t}(ct_raw_{i}_{dt}.thread_elements()[0]);\n"
+                    f"        ct_{i}_{dt}.thread_elements()[1] = {inter_t}(ct_raw_{i}_{dt}.thread_elements()[1]);"
+                )
         for rt in range(rts):
             q_expr = f"q_{rt}_{i}" if hoist_q else "qt"
             if not hoist_q:
                 inter_mac.append(
                     f"        simdgroup_load(qt, q_base + (pr + {rt * 8}u) * DHQK + {i * 8}u, DHQK);"
                 )
+            if T == inter_t:
+                q_inter_expr = q_expr
+            else:
+                inter_mac.append(
+                    f"        simdgroup_{inter_t}8x8 qf_{rt}_{i};\n"
+                    f"        qf_{rt}_{i}.thread_elements()[0] = {inter_t}({q_expr}.thread_elements()[0]);\n"
+                    f"        qf_{rt}_{i}.thread_elements()[1] = {inter_t}({q_expr}.thread_elements()[1]);"
+                )
+                q_inter_expr = f"qf_{rt}_{i}"
             for dt in range(dts_hv):
                 inter_mac.append(
-                    f"        simdgroup_multiply_accumulate(o_{rt}_{dt}, {q_expr}, ct_{i}_{dt}, o_{rt}_{dt});"
+                    f"        simdgroup_multiply_accumulate(o_{rt}_{dt}, {q_inter_expr}, ct_{i}_{dt}, o_{rt}_{dt});"
                 )
     for rt in range(rts):
         for dt in range(dts_hv):
@@ -639,7 +661,7 @@ def _get_parallel_kernel(
     device const {T}* q_base = matQ + (bh * S + nc * L) * DHQK;
     device const {T}* k_base = matK + (bh * S + nc * L) * DHQK;
     device const {T}* v_base = matV + (bh * S + nc * L) * DHHV;
-    device const {T}* c_base = matC_states + (bh * (NC + 1u) + nc) * DHQK * DHHV;
+    device const {C_T}* c_base = matC_states + (bh * (NC + 1u) + nc) * DHQK * DHHV;
     device {T}* h_base = matHout + (bh * S + nc * L) * DHHV;
 
     uint n_off = (bh * (NC + 1u) + nc) * DHQK;
@@ -674,7 +696,7 @@ def _get_parallel_kernel(
     """
 
     kernel = mx.fast.metal_kernel(
-        name=f"mlstm_par_sg_{T}_L{L}_Q{dhqk}_V{dhhv}_{tm}x{kb}x{bn}",
+        name=f"mlstm_par_sg_{T}_{C_T}_L{L}_Q{dhqk}_V{dhhv}_{tm}x{kb}x{bn}",
         input_names=[
             "matQ", "matK", "matV", "matC_states", "vecN_states",
             "scaMinter_states", "vecI", "vecB", "scalar_params", "params",
@@ -708,8 +730,6 @@ def mlstm_chunkwise_parallel_fw_Hintra_simdgroup(
     matQ = mx.contiguous(matQ)
     matK = mx.contiguous(matK)
     matV = mx.contiguous(matV)
-    if matC_states.dtype != matQ.dtype:
-        matC_states = mx.array(matC_states, dtype=matQ.dtype)
     matC_states = mx.contiguous(matC_states)
     vecN_states = mx.contiguous(vecN_states)
     scaMinter_states = mx.contiguous(scaMinter_states)
@@ -719,12 +739,16 @@ def mlstm_chunkwise_parallel_fw_Hintra_simdgroup(
     B, NH, S, DHQK = matQ.shape
     DHHV = matV.shape[3]
     dtype = matQ.dtype
+    c_dtype = matC_states.dtype
     if dtype not in _DTYPE_MAP:
         raise TypeError(f"simdgroup parallel kernel supports float32/float16, got {dtype}")
+    if c_dtype not in _DTYPE_MAP:
+        raise TypeError(f"simdgroup parallel state dtype supports float32/float16, got {c_dtype}")
     T = _DTYPE_MAP[dtype]
+    C_T = _DTYPE_MAP[c_dtype]
 
     tm_val, kb_val, bn_val = select_sg_parallel_tile(L, DHQK, DHHV, dtype, tm=tm, kb=kb, bn=bn)
-    kernel = _get_parallel_kernel(T, L, DHQK, DHHV, tm_val, kb_val, bn_val)
+    kernel = _get_parallel_kernel(T, C_T, L, DHQK, DHHV, tm_val, kb_val, bn_val)
 
     params = mx.array([S, NC], dtype=mx.uint32)
     scalar_params = mx.concatenate([

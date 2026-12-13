@@ -442,9 +442,11 @@ def mlstm_chunkwise_parallel_fw_Hintra_metal(
         vecMout: (B, NH, S)
     """
     if backend == "auto":
-        # Benchmark winner for Phase 2: simdgroup_matrix at small head dims (DHQK <= 64),
-        # Metal 4 mpp::tensor_ops cooperative tensors at medium/7B head dims (DHQK > 64).
-        backend = "simdgroup" if matQ.shape[3] <= 64 else "mpp"
+        # Phase 2 selector: simdgroup_matrix wins at small head dims (DHQK <= 64)
+        # and low chunk-head occupancy (NC * B * NH <= 16, e.g. B=1, S=64..128),
+        # while Metal 4 mpp::tensor_ops wins decisively at larger S/batch occupancy.
+        B_in, NH_in, _, DHQK_in = matQ.shape
+        backend = "simdgroup" if (DHQK_in <= 64 or NC * B_in * NH_in <= 16) else "mpp"
     if backend == "mpp":
         from .mlstm_chunkwise_mpp import mlstm_chunkwise_parallel_fw_Hintra_mpp
         return mlstm_chunkwise_parallel_fw_Hintra_mpp(

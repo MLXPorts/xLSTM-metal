@@ -456,6 +456,7 @@ def mlstm_chunkwise_recurrent_fw_C_mpp(
 
 def _get_parallel_kernel(
     T: str,
+    C_T: str,
     L: int,
     dhqk: int,
     dhhv: int,
@@ -463,7 +464,7 @@ def _get_parallel_kernel(
     kb: int,
     bn: int,
 ) -> mx.fast.metal_kernel:
-    key = (T, L, dhqk, dhhv, tm, kb, bn)
+    key = (T, C_T, L, dhqk, dhhv, tm, kb, bn)
     cached = _PAR_KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
@@ -504,6 +505,41 @@ def _get_parallel_kernel(
             auto idx = Oc.get_multidimensional_index(i);
             matHout[(bh * S + nc * L + pr + (uint)idx[1]) * DHHV + col0 + (uint)idx[0]] = {T}(Oc[i]);
         }}
+    }}"""
+
+    if T == C_T:
+        inter_block = """
+    // Inter-chunk: Oc = diag(bbar_scaled) @ (Q @ C_k)
+    opInter.run(sQ, sC, Oc);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < (int)Oc.get_capacity(); ++i) {
+        if (Oc.is_valid_element(i)) {
+            Oc[i] *= tg_bbar[Oc.get_multidimensional_index(i)[1]];
+        }
+    }"""
+    else:
+        # Native Metal 4 mixed-dtype matmul2d (e.g. half Q x float C_k -> float):
+        # run opInter into its own cooperative layout and hand off via threadgroup
+        # float tile into Oc so C_k is never cast to half in DRAM or truncated.
+        inter_block = f"""
+    {{
+        typedef remove_addrspace_t<decltype(sC)> c_t;
+        auto Oc_inter = opInter.get_destination_cooperative_tensor<q_t, c_t, float>();
+        opInter.run(sQ, sC, Oc_inter);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < (int)Oc_inter.get_capacity(); ++i) {{
+            if (Oc_inter.is_valid_element(i)) {{
+                Oc_inter[i] *= tg_bbar[Oc_inter.get_multidimensional_index(i)[1]];
+            }}
+        }}
+        threadgroup float tg_inter[{tm} * {bn}];
+        typedef tensor<threadgroup float, dextents<int, 2>, tensor_inline> tg_inter_t;
+        tg_inter_t Inter_tg(tg_inter, dextents<int, 2>({bn}, {tm}), array<int, 2>{{1, (int){bn}}});
+        auto sInter = Inter_tg.slice<{bn}, {tm}>(0, 0);
+        Oc_inter.store(sInter);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        Oc.load(sInter);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }}"""
 
     src = f"""
@@ -551,14 +587,15 @@ def _get_parallel_kernel(
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     typedef tensor<device {T}, dextents<int, 2>, tensor_inline> dev_t;
+    typedef tensor<device {C_T}, dextents<int, 2>, tensor_inline> dev_c_t;
     dev_t Q_chunk((device {T}*)matQ + (bh * S + nc * L) * DHQK,
                   dextents<int, 2>(DHQK, L), array<int, 2>{{1, (int)DHQK}});
     dev_t K_chunk((device {T}*)matK + (bh * S + nc * L) * DHQK,
                   dextents<int, 2>(DHQK, L), array<int, 2>{{1, (int)DHQK}});
     dev_t V_chunk((device {T}*)matV + (bh * S + nc * L) * DHHV,
                   dextents<int, 2>(DHHV, L), array<int, 2>{{1, (int)DHHV}});
-    dev_t C_k((device {T}*)matC_states + (bh * (NC + 1u) + nc) * DHQK * DHHV,
-              dextents<int, 2>(DHHV, DHQK), array<int, 2>{{1, (int)DHHV}});
+    dev_c_t C_k((device {C_T}*)matC_states + (bh * (NC + 1u) + nc) * DHQK * DHHV,
+                dextents<int, 2>(DHHV, DHQK), array<int, 2>{{1, (int)DHHV}});
     dev_t O_chunk(matHout + (bh * S + nc * L) * DHHV,
                   dextents<int, 2>(DHHV, L), array<int, 2>{{1, (int)DHHV}});
 
@@ -585,15 +622,7 @@ def _get_parallel_kernel(
     auto S_ct = opS.get_destination_cooperative_tensor<q_t, k_t, {s_t}>();
 {p_decl}
     auto rsum = opS.get_row_reduction_destination_cooperative_tensor<q_t, k_t, {s_t}>();
-
-    // Inter-chunk: Oc = diag(bbar_scaled) @ (Q @ C_k)
-    opInter.run(sQ, sC, Oc);
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < (int)Oc.get_capacity(); ++i) {{
-        if (Oc.is_valid_element(i)) {{
-            Oc[i] *= tg_bbar[Oc.get_multidimensional_index(i)[1]];
-        }}
-    }}
+{inter_block}
 
     // Inter-chunk normalizer: tg_n[lr] = (Q[lr] . n_k) * bbar_scaled[lr]
     uint n_off = (bh * (NC + 1u) + nc) * DHQK;
@@ -663,7 +692,7 @@ def _get_parallel_kernel(
     """
 
     kernel = mx.fast.metal_kernel(
-        name=f"mlstm_par_mpp_{T}_L{L}_Q{dhqk}_V{dhhv}_{tm}x{kb}x{bn}",
+        name=f"mlstm_par_mpp_{T}_{C_T}_L{L}_Q{dhqk}_V{dhhv}_{tm}x{kb}x{bn}",
         input_names=[
             "matQ", "matK", "matV", "matC_states", "vecN_states",
             "scaMinter_states", "vecI", "vecB", "scalar_params", "params",
@@ -697,8 +726,6 @@ def mlstm_chunkwise_parallel_fw_Hintra_mpp(
     matQ = mx.contiguous(matQ)
     matK = mx.contiguous(matK)
     matV = mx.contiguous(matV)
-    if matC_states.dtype != matQ.dtype:
-        matC_states = mx.array(matC_states, dtype=matQ.dtype)
     matC_states = mx.contiguous(matC_states)
     vecN_states = mx.contiguous(vecN_states)
     scaMinter_states = mx.contiguous(scaMinter_states)
@@ -708,12 +735,16 @@ def mlstm_chunkwise_parallel_fw_Hintra_mpp(
     B, NH, S, DHQK = matQ.shape
     DHHV = matV.shape[3]
     dtype = matQ.dtype
+    c_dtype = matC_states.dtype
     if dtype not in _DTYPE_MAP:
         raise TypeError(f"MPP parallel kernel supports float32/float16, got {dtype}")
+    if c_dtype not in _DTYPE_MAP:
+        raise TypeError(f"MPP parallel state dtype supports float32/float16, got {c_dtype}")
     T, _ = _DTYPE_MAP[dtype]
+    C_T, _ = _DTYPE_MAP[c_dtype]
 
     tm_val, kb_val, bn_val = select_mpp_parallel_tile(L, DHQK, DHHV, dtype, tm=tm, kb=kb, bn=bn)
-    kernel = _get_parallel_kernel(T, L, DHQK, DHHV, tm_val, kb_val, bn_val)
+    kernel = _get_parallel_kernel(T, C_T, L, DHQK, DHHV, tm_val, kb_val, bn_val)
 
     params = mx.array([S, NC], dtype=mx.uint32)
     scalar_params = mx.concatenate([
